@@ -1,0 +1,19 @@
+/* Arsip Vision: native responsive Streamlit controls, entirely local fonts. */
+:root { --av-accent: #2563eb; }
+html, body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+.block-container { max-width: 1420px; padding-top: 1.5rem; padding-bottom: 2.5rem; }
+h1 { letter-spacing: -.035em; font-weight: 750; }
+h2, h3 { letter-spacing: -.02em; }
+[data-testid="stMetric"] { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: .75rem; padding: 1rem; }
+[data-testid="stImage"] img { border-radius: .5rem; }
+[data-testid="stSidebar"] { border-right: 1px solid color-mix(in srgb, currentColor 15%, transparent); }
+.stButton button, .stDownloadButton button, .stLinkButton a { min-height: 2.65rem; border-radius: .5rem; }
+.stButton button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 3px solid var(--av-accent); outline-offset: 2px; }
+[data-testid="stFileUploader"] { border-radius: .7rem; }
+@media (max-width: 768px) {
+ .block-container { padding-left: .85rem; padding-right: .85rem; }
+ h1 { font-size: 1.7rem; }
+ [data-testid="stHorizontalBlock"] { flex-wrap: wrap; }
+ [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] { min-width: min(100%, 290px); flex: 1 1 290px; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

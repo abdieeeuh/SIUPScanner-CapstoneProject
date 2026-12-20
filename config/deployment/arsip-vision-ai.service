@@ -1,0 +1,28 @@
+[Unit]
+Description=Arsip Vision local Gemma inference worker
+After=network-online.target arsip-vision-db.service arsip-ollama.service
+Wants=network-online.target arsip-vision-db.service arsip-ollama.service
+[Service]
+Type=simple
+User=arsipvision
+Group=arsipvision
+WorkingDirectory=/srv/arsip-vision
+EnvironmentFile=/srv/arsip-vision/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/srv/arsip-vision
+Environment=XDG_CACHE_HOME=/srv/arsip-vision/.cache
+Environment=OMP_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=2
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/srv/arsip-vision/.local /srv/arsip-vision/storage_arsip /srv/arsip-vision/.cache /srv/arsip-vision/.streamlit
+ExecStart=/srv/arsip-vision/.venv/bin/python -m modules.processing_worker
+TimeoutStopSec=660
+[Install]
+WantedBy=multi-user.target

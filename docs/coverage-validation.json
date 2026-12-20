@@ -1,0 +1,43 @@
+{
+  "measured_at": "2026-12-10T10:13:43.913041+00:00",
+  "tests_passed": 710,
+  "subtests_passed": 23,
+  "skipped": 0,
+  "failures": 0,
+  "seconds": 116.35,
+  "statement_coverage_percent": 94.38498271035732,
+  "scope": [
+    "app",
+    "benchmarks",
+    "modules",
+    "views",
+    "config",
+    "migrations",
+    "scripts"
+  ],
+  "totals": {
+    "covered_lines": 5732,
+    "num_statements": 6073,
+    "percent_covered": 94.38498271035732,
+    "percent_covered_display": "94",
+    "missing_lines": 341,
+    "excluded_lines": 3,
+    "percent_statements_covered": 94.38498271035732,
+    "percent_statements_covered_display": "94"
+  },
+  "baseline": {
+    "tests": 374,
+    "subtests": 23,
+    "statement_coverage_percent": 82.14
+  },
+  "checks": {
+    "ruff": "passed",
+    "compileall": "passed",
+    "pip_check": "passed"
+  },
+  "limitations": [
+    "No operational database configured; real officer package prepared, not imported",
+    "No production Google Form submission",
+    "Target Ubuntu hardware, MySQL8 and officer UAT pending"
+  ]
+}

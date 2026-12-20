@@ -1,0 +1,23 @@
+[Unit]
+Description=Arsip Vision MySQL Community 8.4 LTS
+After=network.target
+[Service]
+Type=simple
+User=arsipmysql
+Group=arsipmysql
+RuntimeDirectory=arsip-mysql
+RuntimeDirectoryMode=0750
+ExecStart=/opt/arsip-mysql/bin/mysqld --defaults-file=/etc/arsip-vision/mysql.cnf
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/arsip-mysql /var/log/arsip-mysql /run/arsip-mysql
+LimitNOFILE=16384
+TimeoutStartSec=180
+TimeoutStopSec=120
+[Install]
+WantedBy=multi-user.target

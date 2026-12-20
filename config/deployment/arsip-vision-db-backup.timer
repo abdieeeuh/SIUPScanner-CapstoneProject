@@ -1,0 +1,8 @@
+[Unit]
+Description=Arsip Vision daily database backup schedule
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+RandomizedDelaySec=900
+Persistent=true
+[Install]
+WantedBy=timers.target

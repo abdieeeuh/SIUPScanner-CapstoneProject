@@ -1,0 +1,30 @@
+# Python and local environments
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.json
+htmlcov/
+# Private credentials, officer choices, archives, evaluation data
+.env
+.env.*
+!.env.example
+.local/
+.streamlit/secrets.toml
+*.pem
+*.key
+*.p12
+*.pfx
+storage_arsip/
+arsip-untuk-training-AI/
+*.xlsx
+*.csv
+*.log
+*.zip
+*.sql
+*.docx
+benchmarks/results/

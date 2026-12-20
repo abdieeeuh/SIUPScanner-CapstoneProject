@@ -1,0 +1,12 @@
+.....................                                                    [100%]
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.12.16-final-0 _______________
+
+Name                              Stmts   Miss  Cover   Missing
+---------------------------------------------------------------
+modules/officer_provisioning.py     159     16    90%   72, 80-82, 85, 91, 109, 159-161, 172, 182, 186-187, 226, 261
+scripts/provision_officers.py        29      8    72%   25-26, 33-40, 44
+---------------------------------------------------------------
+TOTAL                               188     24    87%
+Required test coverage of 80% reached. Total coverage: 87.23%
+21 passed in 2.74s

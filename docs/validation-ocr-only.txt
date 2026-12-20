@@ -1,0 +1,78 @@
+Arsip Vision OCR + local Gemma only — 2026-12-11 UTC
+Python3.12.16; non-root; isolated MySQL8.4 loopback13306; local browser fixtures
+Scopes unchanged: app, benchmarks, modules, views, config, migrations, scripts
+No production Google Form test responses.
+
+............................................ [  5%]
+........................................................................ [ 15%]
+........................................................................ [ 25%]
+........................................................................ [ 35%]
+........................................................................ [ 44%]
+........................................................................ [ 54%]
+........................................................................ [ 64%]
+........................................................................ [ 73%]
+........................................................................ [ 83%]
+........................................................................ [ 93%]
+.................................................                        [100%]
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.12.16-final-0 _______________
+
+Name                                 Stmts   Miss  Cover
+--------------------------------------------------------
+app.py                                  60     10    83%
+benchmarks/evaluate.py                  98      0   100%
+benchmarks/load_test.py                136     30    78%
+benchmarks/training_smoke.py           219     19    91%
+config/__init__.py                       0      0   100%
+config/settings.py                      41      1    98%
+migrations/__init__.py                   0      0   100%
+migrations/backup.py                    29      0   100%
+migrations/box_batch.py                 11      2    82%
+migrations/dispatch.py                   4      0   100%
+migrations/migrate.py                   85      9    89%
+migrations/processing.py                 6      0   100%
+migrations/verify_google_form.py        28      2    93%
+modules/__init__.py                      0      0   100%
+modules/ai_client.py                   106      3    97%
+modules/ai_prompt.py                     2      0   100%
+modules/archive_numbering.py            20      0   100%
+modules/archive_session_manager.py     323     24    93%
+modules/auth_manager.py                398      0   100%
+modules/automatic_submission.py        110     10    91%
+modules/backup_manager.py              197      0   100%
+modules/box_batch_manager.py           219      0   100%
+modules/browser_submission.py          179      0   100%
+modules/db_manager.py                  330     36    89%
+modules/db_schema.py                    32      7    78%
+modules/excel_handler.py               161      2    99%
+modules/extractor.py                   117      1    99%
+modules/form_dispatch.py               336      0   100%
+modules/form_worker.py                  13      0   100%
+modules/google_form_handler.py          56      6    89%
+modules/legacy_import.py                75     20    73%
+modules/ocr_engine.py                  128     11    91%
+modules/officer_provisioning.py        159     16    90%
+modules/officer_sql.py                  49      2    96%
+modules/pdf_reporter.py                220      5    98%
+modules/preprocessor.py                179     11    94%
+modules/processing_queue.py            175     15    91%
+modules/processing_worker.py           131      0   100%
+modules/storage_manager.py             171      0   100%
+modules/submission_manager.py          113     12    89%
+modules/ui_alerts.py                    29     29     0%
+scripts/provision_officers.py           35      8    77%
+scripts/run_local.py                    41      0   100%
+views/__init__.py                        0      0   100%
+views/common.py                         38      0   100%
+views/dashboard.py                      26      2    92%
+views/history.py                       115      0   100%
+views/login.py                          66      0   100%
+views/scanner.py                       578     15    97%
+views/services.py                       59     17    71%
+views/sessions.py                      173      4    98%
+views/settings.py                      143      0   100%
+--------------------------------------------------------
+TOTAL                                 6019    329    95%
+Coverage JSON written to file /tmp/arsip-ocr-only-final-coverage.json
+Required test coverage of 90% reached. Total coverage: 94.53%
+741 passed, 28 subtests passed in 118.57s (0:01:58)

@@ -1,0 +1,358 @@
+"""Complete local backups; restore only into an empty migrated database.
+
+Backup contains credentials and officer mappings: store privately on encrypted,
+access-controlled media. Login sessions are never restored.
+"""
+
+from __future__ import annotations
+from copy import deepcopy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import zipfile
+import uuid
+from modules.db_manager import get_connection
+from modules.storage_manager import STORAGE_ROOT
+
+TABLES = (
+    "users",
+    "archive_sessions",
+    "arsip_siup",
+    "peminjaman_arsip",
+    "audit_logs",
+    "processing_users",
+    "processing_jobs",
+    "form_submission_jobs",
+)
+MAX_UNPACKED = 2 * 1024**3
+
+
+def _authorize(cur, user_id):
+    cur.execute("SELECT role,is_active FROM users WHERE id=%s", (user_id,))
+    user = cur.fetchone()
+    if not user or user["role"] != "admin" or not user["is_active"]:
+        raise ValueError("Akses administrator diperlukan.")
+
+
+def build_full_backup_zip(
+    excel_path: Path,
+    eval_log_path: Path,
+    storage_root: Path = STORAGE_ROOT,
+    include_files: bool = True,
+    admin_user_id: int | None = None,
+) -> bytes:
+    if os.getenv("ARSIP_MAINTENANCE", "").lower() != "true":
+        raise ValueError("Hentikan aplikasi dan aktifkan ARSIP_MAINTENANCE=true untuk backup konsisten.")
+    with get_connection() as conn, conn.cursor() as cur:
+        _authorize(cur, admin_user_id)
+        cur.execute("SELECT COUNT(*) AS n FROM user_sessions WHERE expires_at>NOW()")
+        if cur.fetchone()["n"]:
+            raise ValueError("Cabut seluruh sesi login setelah aplikasi dihentikan sebelum membuat backup.")
+        cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+        dump = {}
+        for table in TABLES:
+            cur.execute(f"SELECT * FROM `{table}`")
+            dump[table] = list(cur.fetchall())
+    members = {"db_dump.json": json.dumps(dump, default=str, ensure_ascii=False).encode()}
+    for path, name in ((excel_path, "rekap_arsip.xlsx"), (eval_log_path, "evaluasi_log.csv")):
+        if path.exists():
+            members[name] = path.read_bytes()
+    if include_files and storage_root.exists():
+        for path in storage_root.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                members["storage_arsip/" + path.relative_to(storage_root).as_posix()] = path.read_bytes()
+    manifest = {
+        "schema_version": 4,
+        "app": "Arsip Vision",
+        "storage_root": str(storage_root.resolve()),
+        "checksums": {name: hashlib.sha256(raw).hexdigest() for name, raw in members.items()},
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, raw in members.items():
+            archive.writestr(name, raw)
+        archive.writestr("backup_manifest.json", json.dumps(manifest))
+    return buf.getvalue()
+
+
+def _validate_backup(archive):
+    names = archive.namelist()
+    if len(names) != len(set(names)) or len(names) > 100000:
+        raise ValueError("Daftar anggota backup tidak valid.")
+    if sum(item.file_size for item in archive.infolist()) > MAX_UNPACKED:
+        raise ValueError("Ukuran backup melebihi batas.")
+    for name in names:
+        path = PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name:
+            raise ValueError("Jalur/path backup tidak aman.")
+        if name not in (
+            "db_dump.json",
+            "backup_manifest.json",
+            "rekap_arsip.xlsx",
+            "evaluasi_log.csv",
+        ) and not name.startswith("storage_arsip/"):
+            raise ValueError("Jalur/path backup tidak dikenali.")
+    manifest = json.loads(archive.read("backup_manifest.json"))
+    if manifest.get("schema_version") not in (2, 3, 4):
+        raise ValueError("Backup lama tidak lengkap untuk restore sesi. Gunakan salinan database utuh.")
+    checksums = manifest.get("checksums", {})
+    if set(checksums) != set(names) - {"backup_manifest.json"}:
+        raise ValueError("Manifest backup tidak lengkap.")
+    for name, sha in checksums.items():
+        if hashlib.sha256(archive.read(name)).hexdigest() != sha:
+            raise ValueError("Checksum backup tidak sesuai.")
+    dump = json.loads(archive.read("db_dump.json"))
+    if manifest.get("schema_version") == 2:
+        dump = {
+            **{name: [] for name in ("processing_users", "processing_jobs", "form_submission_jobs")},
+            **dump,
+        }
+    if set(dump) != set(TABLES) or any(not isinstance(rows, list) for rows in dump.values()):
+        raise ValueError("Tabel backup tidak lengkap.")
+    return dump
+
+
+def _recap_is_valid(raw: bytes | None) -> bool:
+    if not raw:
+        return False
+    from openpyxl import load_workbook
+    from modules.excel_handler import COLUMNS
+
+    workbook = None
+    try:
+        workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=False)
+        return list(next(workbook.active.iter_rows(values_only=True), ())) == COLUMNS
+    except Exception:
+        return False
+    finally:
+        if workbook is not None:
+            workbook.close()
+
+
+def _restore_recap(session, source_root, root, outputs):
+    old_status = session.get("recap_status")
+    original = session.get("recap_path")
+    rebased = None
+    if original and source_root:
+        path = Path(original).resolve()
+        if source_root in path.parents:
+            rebased = (root / path.relative_to(source_root)).resolve()
+    changed = {
+        **session,
+        "recap_lease_token": None,
+        "recap_lease_expires_at": None,
+        "last_batch_dispatch_at": None,
+        "recap_path": str(rebased) if rebased else None,
+    }
+    needs_recap = session.get("submission_mode") == "BOX_BATCH" and (
+        session.get("workflow_stage") in ("FINALIZING", "READY_TO_CLOSE", "CLOSED")
+        or old_status in ("READY", "PROCESSING")
+    )
+    if needs_recap and (
+        old_status == "PROCESSING" or not rebased or not _recap_is_valid(outputs.get(rebased))
+    ):
+        changed = {
+            **changed,
+            "workflow_stage": "FINALIZING",
+            "recap_status": "FAILED",
+            "recap_failure": "Rekap hasil pemulihan perlu dibuat ulang. Konfirmasi dan nomor yang tersimpan tetap dipertahankan.",
+        }
+    return changed
+
+
+def _quarantine_attempt(job):
+    return {
+        **job,
+        "status": "UNCERTAIN",
+        "lease_expires_at": None,
+        "remote_response_id": None,
+        "confirmation_method": None,
+        "failure_reason": "Status setelah backup belum dapat dipastikan. Periksa respons sebelum mengirim ulang.",
+    }
+
+
+def _unknown_attempt(record):
+    # This is a recovery barrier, not evidence that a network request happened.
+    from modules.form_dispatch import snapshot_hash
+
+    return {
+        "id": str(uuid.uuid4()),
+        "record_id": record["id"],
+        "user_id": record["user_id"],
+        "transport": "browser",
+        "payload_hash": snapshot_hash(record),
+        "status": "UNCERTAIN",
+        "attempted_at": None,
+        "lease_expires_at": None,
+        "remote_response_id": None,
+        "confirmation_method": None,
+        "failure_reason": "Backup tidak membuktikan status pengiriman sesudah waktu salinan. Rekonsiliasi diperlukan.",
+    }
+
+
+def prepare_restore_state(dump: dict, source_root: Path | None, root: Path, outputs: dict) -> dict:
+    """Create a restore-safe snapshot without changing the supplied backup data.
+
+    A snapshot cannot prove that an unsent record was not submitted later. Every
+    frozen, unconfirmed record is therefore quarantined unless a receipt already
+    proves acceptance; collection-only drafts retain their local draft state.
+    """
+    restored = deepcopy(dump)
+    source_root = Path(source_root).resolve() if source_root else None
+    root = Path(root).resolve()
+    restored["archive_sessions"] = [
+        {
+            **_restore_recap(session, source_root, root, outputs),
+            "restore_review_required": int(session.get("status") != "COMPLETED"),
+        }
+        for session in restored["archive_sessions"]
+    ]
+    sessions = {session["id"]: session for session in restored["archive_sessions"]}
+    jobs = [
+        (_quarantine_attempt(job) if job.get("status") in ("QUEUED", "RUNNING", "UNCERTAIN") else job)
+        for job in restored["form_submission_jobs"]
+    ]
+    records = []
+    for record in restored["arsip_siup"]:
+        row = dict(record)
+        if row.get("folder_arsip") and source_root:
+            original = Path(row["folder_arsip"]).resolve()
+            if source_root in original.parents:
+                row["folder_arsip"] = str(root / original.relative_to(source_root))
+        session = sessions.get(row.get("archive_session_id"))
+        related = [index for index, job in enumerate(jobs) if job.get("record_id") == row["id"]]
+        receipt = any(jobs[index].get("status") == "SUBMITTED" for index in related)
+        pending = row.get("google_form_status") not in ("SUBMISSION_CONFIRMED", "DISCARDED")
+        frozen = bool(
+            session
+            and row.get("provisional_file_number") is not None
+            and (
+                (
+                    session.get("submission_mode") == "BOX_BATCH"
+                    and session.get("workflow_stage") != "COLLECTING"
+                )
+                or row.get("google_form_status")
+                in (
+                    "SUBMISSION_PENDING",
+                    "FORM_OPENED",
+                    "SUBMISSION_FAILED",
+                    "AUTO_QUEUED",
+                    "AUTO_SUBMITTING",
+                    "AUTO_UNCERTAIN",
+                )
+            )
+        )
+        active_unknown = [index for index in related if jobs[index].get("status") == "UNCERTAIN"]
+        if pending and not receipt and (frozen or active_unknown):
+            if not active_unknown:
+                if related:
+                    latest = max(
+                        related,
+                        key=lambda index: (str(jobs[index].get("created_at", "")), str(jobs[index]["id"])),
+                    )
+                    jobs[latest] = _quarantine_attempt(jobs[latest])
+                else:
+                    jobs.append(_unknown_attempt(row))
+            row = {
+                **row,
+                "google_form_status": "AUTO_UNCERTAIN",
+                "failure_reason": "Status sesudah pemulihan belum pasti. Jangan mengirim ulang sebelum rekonsiliasi.",
+            }
+            if session and session.get("submission_mode") == "BOX_BATCH":
+                session["workflow_stage"] = "RECONCILIATION"
+        records.append(row)
+    restored["arsip_siup"] = records
+    restored["form_submission_jobs"] = jobs
+    restored["processing_users"] = [{**row, "last_claimed": 0} for row in restored["processing_users"]]
+    restored["processing_jobs"] = [
+        {**row, "status": "QUEUED", "worker_id": None, "lease_token": None, "lease_expires_at": None}
+        if row.get("status") == "RUNNING"
+        else row
+        for row in restored["processing_jobs"]
+    ]
+    return restored
+
+
+def restore_from_backup_zip(
+    zip_bytes: bytes,
+    excel_path: Path,
+    eval_log_path: Path,
+    storage_root: Path = STORAGE_ROOT,
+    mode: str = "merge",
+) -> tuple[bool, str]:
+    """Offline operator recovery. No overwrites/deletes; stop the app first.
+
+    Restoring into an empty database is a server-operator action, not a web flow.
+    Schema must already be migrated. Refuse occupied storage or existing rows.
+    """
+    if mode != "merge":
+        return False, "Restore replace/destruktif dinonaktifkan. Gunakan database pemulihan kosong."
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            dump = _validate_backup(archive)
+            manifest = json.loads(archive.read("backup_manifest.json"))
+            source_root = Path(manifest["storage_root"]).resolve() if manifest.get("storage_root") else None
+            root = storage_root.resolve()
+            outputs = {}
+            for name in archive.namelist():
+                if name.startswith("storage_arsip/") and not name.endswith("/"):
+                    target = (root / name[len("storage_arsip/") :]).resolve()
+                    if root not in target.parents:
+                        raise ValueError("Jalur/path di luar storage.")
+                    outputs[target] = archive.read(name)
+            for path, name in ((excel_path, "rekap_arsip.xlsx"), (eval_log_path, "evaluasi_log.csv")):
+                if name in archive.namelist():
+                    outputs[path.resolve()] = archive.read(name)
+            dump = prepare_restore_state(dump, source_root, root, outputs)
+            if any(target.exists() for target in outputs):
+                raise ValueError("Storage tujuan sudah berisi data; restore tidak akan menimpa file.")
+            with get_connection() as conn, conn.cursor() as cur:
+                for table in TABLES:
+                    cur.execute(f"SELECT COUNT(*) AS n FROM `{table}`")
+                    if cur.fetchone()["n"]:
+                        raise ValueError("Database tujuan harus kosong. Data existing tidak diubah.")
+                written = []
+                try:
+                    for table in TABLES:
+                        cur.execute(f"SHOW COLUMNS FROM `{table}`")
+                        columns = cur.fetchall()
+                        generated = {r["Field"] for r in columns if "GENERATED" in r.get("Extra", "")}
+                        allowed = {r["Field"] for r in columns if r["Field"] not in generated}
+                        for row in dump[table]:
+                            fields = [key for key in row if key in allowed]
+                            if set(row) - allowed - generated:
+                                raise ValueError("Kolom backup tidak kompatibel.")
+                            sql = (
+                                f"INSERT INTO `{table}` ("
+                                + ",".join("`" + k + "`" for k in fields)
+                                + ") VALUES ("
+                                + ",".join(["%s"] * len(fields))
+                                + ")"
+                            )
+                            cur.execute(sql, tuple(row[k] for k in fields))
+                    for target, raw in outputs.items():
+                        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        written.append(target)
+                        with os.fdopen(descriptor, "wb") as stream:
+                            stream.write(raw)
+                    cur.execute("DELETE FROM user_sessions")
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    for target in written:
+                        target.unlink(missing_ok=True)
+                    raise
+    except ValueError as exc:
+        return False, str(exc)
+    except Exception:
+        return (
+            False,
+            "Pemulihan gagal. Periksa integritas backup dan akses database/storage melalui administrator.",
+        )
+    return (
+        True,
+        "Database, sesi, dan original dipulihkan. Login dicabut; periksa hasil restore dan rekonsiliasi submission sebelum melanjutkan pengiriman.",
+    )

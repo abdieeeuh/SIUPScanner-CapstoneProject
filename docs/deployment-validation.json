@@ -1,0 +1,56 @@
+{
+  "checked_at": "2026-12-11T03:40:00.560806+00:00",
+  "url": "https://70.153.24.128",
+  "deployment": "ACTIVE",
+  "runtime_path": "/srv/arsip-vision",
+  "os": "Kali Linux Rolling2026.2",
+  "vcpus": 4,
+  "ram_gib_approximately": 16,
+  "database": "MySQL Community8.4.13",
+  "schema_versions": [
+    1,
+    2,
+    3
+  ],
+  "active_accounts": 41,
+  "officer_accounts": 40,
+  "admin_accounts": 1,
+  "tests": {
+    "passed": 712,
+    "subtests_passed": 23,
+    "skipped": 0,
+    "failed": 0,
+    "seconds": 110.48,
+    "statement_coverage_percent": 94.38498271035732,
+    "executed_as": "non-root",
+    "database": "isolated MySQL8.4,port13306"
+  },
+  "checks": {
+    "https_health": "PASS",
+    "real_browser_login_admin_and_officer": "PASS",
+    "mandatory_password_change": "PASS",
+    "logout": "PASS",
+    "gemma_model_available": "PASS",
+    "rapidocr_local_models": "PASS",
+    "browser_sandbox_under_service_properties": "PASS",
+    "google_form_readonly_mapping": "8fields/40choices verified",
+    "certbot_renewal_dry_run": "PASS",
+    "database_backup_gzip_integrity": "PASS",
+    "ruff": "PASS",
+    "compileall": "PASS",
+    "pip_check": "PASS"
+  },
+  "synthetic_vision_smoke": {
+    "two_fields_exact_match": true,
+    "seconds": 93.57,
+    "research_accuracy_claim": false
+  },
+  "production_google_form_test_posts": 0,
+  "limitations": [
+    "4vCPU/16GiB actualserver differs fromUbuntu32GBtarget",
+    "approximately5.7GBdiskremaining;expandbeforelargevolumes",
+    "30officers workload notbenchmarked",
+    "offsite/originalstoragebackupdestination notconfigured",
+    "realofficer UATand authorizedGoogleFormE2E pending"
+  ]
+}
