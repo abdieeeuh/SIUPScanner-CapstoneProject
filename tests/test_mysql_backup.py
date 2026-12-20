@@ -52,7 +52,7 @@ def test_real_migration_and_backup_roundtrip(tmp_path, monkeypatch):
                 )
                 uid = cur.lastrowid
                 conn.commit()
-            service = ArchiveService(submission_validator=lambda row: None)
+            service = ArchiveService(submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
             session = service.start_session(uid, "00125", "2015")
             # Preserve the old per-record recovery contract for an existing session.
             with db.get_connection() as conn, conn.cursor() as cur:
@@ -69,7 +69,7 @@ def test_real_migration_and_backup_roundtrip(tmp_path, monkeypatch):
                     [("original.png", b"original-exact-" + bytes([index]))],
                     root=source,
                 )
-                row = service.create_draft(session["id"], uid, did, info["folder"], info["document_hash"])
+                row = service.create_draft(session["id"], uid, did, info["folder"], info["document_hash"], auto_process=True)
                 if index == 0:
                     service.verify_record(row["id"], uid, "PT TEST", "Jl. Test No. 1", "2015", "BAIK")
                     service.prepare_submission(row["id"], uid)
@@ -94,11 +94,16 @@ def test_real_migration_and_backup_roundtrip(tmp_path, monkeypatch):
                 raw, tmp_path / "restored.xlsx", tmp_path / "restored.csv", destination
             )
             assert ok, msg
-            service = ArchiveService(submission_validator=lambda row: None)
+            service = ArchiveService(submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
             rows = service.records(session["id"], uid)
             assert [r["google_form_status"] for r in rows] == ["SUBMISSION_CONFIRMED", "DRAFT"]
             assert service.session(session["id"], uid)["next_file_number"] == 2
             assert service.session(session["id"], uid)["restore_review_required"] == 1
+            from modules.processing_queue import ProcessingQueue
+            assert ProcessingQueue().claim('restore-review-barrier') is None
+            with db.get_connection() as conn, conn.cursor() as cur:
+                cur.execute('SELECT status FROM processing_requests WHERE record_id=%s', (rows[1]['id'],))
+                assert cur.fetchone()['status'] == 'WAITING'
             for row in rows:
                 folder = Path(row["folder_arsip"])
                 assert destination.resolve() in folder.parents
@@ -131,13 +136,16 @@ def create_synthetic_batch(count, source):
         )
         uid = cur.lastrowid
         conn.commit()
-    service = ArchiveService(submission_validator=lambda row: None)
+    service = ArchiveService(submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
     session = service.start_session(uid, "00226", "2015")
     image = Image.new("RGB", (80, 100), "white")
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     rows = []
     for index in range(count):
+        image.putpixel((0, 0), (index, 0, 0))
+        buffer = io.BytesIO()
+        image.save(buffer, format='PNG')
         did = str(uuid.uuid4())
         saved = save_draft_documents(session["id"], did, [("page.png", buffer.getvalue())], root=source)
         row = service.create_draft(session["id"], uid, did, saved["folder"], saved["document_hash"])
@@ -190,7 +198,7 @@ def test_restored_partial_batch_quarantines_unsent_jobs_and_never_auto_sends(tmp
                     raw, tmp_path / "out.xlsx", tmp_path / "out.csv", destination
                 )
                 assert ok, message
-                service = ArchiveService(submission_validator=lambda row: None)
+                service = ArchiveService(submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
                 restored = service.records(session["id"], uid)
                 assert [row["google_form_status"] for row in restored] == [
                     "SUBMISSION_CONFIRMED",
@@ -250,7 +258,7 @@ def test_ready_batch_recap_is_rebased_and_close_requires_restore_review(tmp_path
                     raw, tmp_path / "out.xlsx", tmp_path / "out.csv", destination
                 )
                 assert ok, message
-                service = ArchiveService(submission_validator=lambda row: None)
+                service = ArchiveService(submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
                 restored = service.session(session["id"], uid)
                 assert restored["workflow_stage"] == "READY_TO_CLOSE" and restored["recap_status"] == "READY"
                 new_path = Path(restored["recap_path"])

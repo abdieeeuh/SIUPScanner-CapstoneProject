@@ -1,5 +1,28 @@
 # Arsip Vision
 
+**Tampilan ruang kerja diperbarui:** login dengan identitas visual arsip, sidebar
+navy, dashboard boks aktif, progres yang mudah dibaca, dan tombol langsung ke Scan
+Arsip. Layout menyesuaikan desktop dan ponsel, memakai font lokal dan kontrol
+Streamlit existing. [Preview dan panduan desain](docs/UI_DESIGN.md).
+
+Validasi setelah redesain: **927 tes + 28 subtes lulus**, tanpa skip; statement
+coverage **93,67%** dan branch **87,20%**. Pemeriksaan browser meliputi dua ukuran
+layar, keyboard, fokus, nama panjang dan kondisi layanan tidak tersedia.
+[Bukti pengujian desain](docs/ui-design-validation.json).
+
+![Preview dashboard; seluruh data pada gambar bersifat sintetis](docs/images/dashboard-desktop.png)
+
+**Perbaikan sumber, 20 Desember 2026:** upload menjadwalkan pembacaan otomatis,
+antrean penuh tidak kehilangan draft, koreksi dilindungi versi record, dan integritas
+manifest/ZIP/Excel/backup diperketat. Evaluator memisahkan kegagalan dan referensi
+UNSCORABLE. Perubahan ini memerlukan **migrasi 4** dan **belum diterapkan ke layanan
+produksi**. [Laporan implementasi, arsitektur, verifikasi dan deployment/rollback](docs/RELIABILITY_2026.md).
+
+Validasi revisi sumber: **921 tes + 28 subtes lulus**, tanpa skip; **statement
+93,67%** dan **branch 87,32%**. Sepuluh skenario beban antrean simulasi menyelesaikan
+396/396 pekerjaan; ini bukan klaim kapasitas inferensi 30 petugas.
+[Bukti pengujian](docs/improvement-validation.json), [hasil antrean](docs/validation-load-queue.json).
+
 **Pembacaan aktif di server, 11 Desember 2026:** hanya **RapidOCR + Gemma lokal**; pilihan metode lain telah dihapus. **741 tes + 28 subtes lulus**, statement coverage **94,53%**. [Perubahan dan hasil pengujian](docs/OCR_GEMMA_ONLY.md).
 
 **Deployment aktif, 11 Desember 2026:** https://70.153.24.128 — 40 akun Petugas dan 1 administrator sudah diimpor. Server aktual menggunakan Kali Linux, 4 vCPU dan sekitar 16 GiB RAM. [Laporan deployment, lokasi credential privat, layanan dan batas kapasitas](docs/DEPLOYMENT_70.153.24.128.md).
@@ -26,7 +49,7 @@ Gemma 4 E4B (`gemma4:e4b`) hanya mengekstrak **nama perusahaan** dan **alamat pe
 - Nomor resmi seluruh batch baru difinalisasi setelah semua respons boks terkonfirmasi. Kegagalan atau ketidakpastian mempertahankan nomor sementara; record yang dipastikan belum terkirim dapat dicoba ulang secara eksplisit.
 - Satu hardfile boleh mempunyai beberapa foto atau halaman PDF. Pengelompokan halaman menentukan satu record dengan jumlah 1.
 - Tahun dokumen dapat dikoreksi tanpa mengubah default sesi; perubahan default berlaku untuk dokumen berikutnya.
-- Satu-satunya alur pembacaan adalah **RapidOCR → teks OCR → Gemma lokal**. Petugas menekan **Proses dengan OCR + Gemma** tanpa memilih metode. Jika OCR atau AI gagal, field yang belum terbaca tetap kosong untuk input manual.
+- Satu-satunya alur pembacaan adalah **RapidOCR → teks OCR → Gemma lokal**. Upload atau kamera menyimpan draft dan permintaan pembacaan secara otomatis, tanpa memilih metode atau menekan tombol OCR tambahan. **Proses Ulang** tersedia bila diperlukan. Jika OCR atau AI gagal, field yang belum terbaca tetap kosong untuk input manual.
 - Dokumen asli tersimpan lokal tanpa perubahan, dilengkapi manifest SHA-256. Identitas draft tidak bergantung pada nomor final.
 - Pemrosesan lokal dapat berjalan tanpa internet setelah dependency dan model siap. Google Form membutuhkan internet; draft offline tetap belum terkonfirmasi.
 - Setelah semua respons terkonfirmasi, aplikasi menyelesaikan nomor resmi, folder dan rekap Excel sebelum sesi dapat ditutup. Kegagalan rekap dapat dipulihkan tanpa mengirim ulang form. Ekspor pending menyertakan status agar tidak tertukar.

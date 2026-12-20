@@ -41,6 +41,7 @@ def fixture_dump():
             "nomor_berkas": None,
             "provisional_file_number": 1,
             "officer_form_mapping_snapshot": "Synthetic Officer",
+            "petugas": "Synthetic Officer",
             "uraian_informasi": "PT SYNTHETIC",
             "alamat": "Jl. Synthetic",
             "tahun": "2015",
@@ -55,6 +56,7 @@ def fixture_dump():
 def workbook():
     wb = Workbook()
     wb.active.append(COLUMNS)
+    wb.active.append(["Synthetic Officer", "PT SYNTHETIC", "Jl. Synthetic", "2015", "BAIK", 1, "125", 1, ""])
     output = io.BytesIO()
     wb.save(output)
     wb.close()
@@ -229,3 +231,16 @@ def test_missing_invalid_or_inflight_recap_retries_outputs_without_resending(tmp
     )
     assert restored["arsip_siup"][0]["nomor_berkas"] == 1
     assert not restored["form_submission_jobs"]
+
+
+def test_header_only_recap_is_not_trusted_when_confirmed_rows_exist(tmp_path):
+    dump = fixture_dump()
+    old, new = tmp_path / "old", tmp_path / "new"
+    path = Path("125/recap.xlsx")
+    dump["archive_sessions"][0].update(workflow_stage="READY_TO_CLOSE", recap_status="READY", recap_path=str(old/path))
+    dump["arsip_siup"][0].update(google_form_status="SUBMISSION_CONFIRMED", nomor_berkas=1)
+    wb = Workbook(); wb.active.append(COLUMNS)
+    raw = io.BytesIO(); wb.save(raw); wb.close()
+    restored = prepare_restore_state(dump, old, new, {(new/path).resolve(): raw.getvalue()})
+    assert restored["archive_sessions"][0]["recap_status"] == "FAILED"
+    assert restored["arsip_siup"][0]["nomor_berkas"] == 1

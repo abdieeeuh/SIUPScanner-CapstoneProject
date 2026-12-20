@@ -19,6 +19,10 @@ htmlcov/
 *.key
 *.p12
 *.pfx
+*.gpg
+*.asc
+*.sqlite
+*.sqlite3
 storage_arsip/
 arsip-untuk-training-AI/
 *.xlsx

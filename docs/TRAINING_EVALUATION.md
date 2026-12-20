@@ -1,6 +1,15 @@
 # Instalasi dan pengujian aktual lokal
 
-Pengukuran berikut berasal dari pengujian sebelum perubahan alur batch boks. Default aplikasi kini Direct Gemma Vision. Waktu RapidOCR + Gemma tidak boleh digunakan sebagai waktu mode Vision; hasil Vision yang dilaporkan tetap hasil aktual development terdahulu, tanpa klaim penelitian baru.
+## Catatan metodologi 20 Desember 2026
+
+Angka pada dokumen ini adalah hasil historis, bukan hasil evaluator v2 atau akurasi
+versi sumber terbaru. Evaluator v2 memasukkan kegagalan dalam metrik overall,
+menandai referensi kosong UNSCORABLE, dan melaporkan denominator secara eksplisit.
+Lihat [kontrak evaluasi terbaru](../benchmarks/README.md) dan
+[laporan implementasi](RELIABILITY_2026.md). Tidak ada dataset/hasil baru yang
+diklaim hanya berdasarkan perbaikan evaluator.
+
+Pengukuran berikut berasal dari pengujian historis sebelum perubahan alur batch boks. Pada eksperimen tersebut aplikasi pernah memakai Direct Gemma Vision; mode itu sudah dihapus dari produksi kini. Waktu RapidOCR + Gemma tidak boleh digunakan sebagai waktu Vision; hasil Vision tetap catatan development terdahulu, tanpa klaim penelitian baru.
 
 Pengukuran development 9 Desember 2026 memakai Linux Kali VM, Python 3.12.16, 4 vCPU (2 core/4 thread), RAM sekitar 16 GiB, tanpa GPU. Target produksi dari pengguna adalah **Ubuntu, RAM 32 GB, CPU saja**; model/jumlah core CPU belum tersedia. Pengukuran ini tidak membuktikan kapasitas server produksi.
 

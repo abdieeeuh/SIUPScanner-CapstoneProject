@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from views.common import CONFIRMED, STATUS_LABELS, show_error
+from modules.history_repository import query_archive_history, get_history_detail, export_history_records, SCOPES
 
 EXPORT_MAP = {
     "petugas": "PETUGAS", "uraian_informasi": "JENIS ARSIP / URAIAN INFORMASI", "alamat": "ALAMAT",
@@ -31,70 +32,52 @@ def export_frame(records: list[dict]) -> pd.DataFrame:
 
 
 def history_rows(user: dict) -> list[dict]:
-    from modules.db_manager import get_arsip_records
-    rows = get_arsip_records(limit=None)
-    return rows if user["role"] == "admin" else [row for row in rows if row.get("user_id") == user["id"]]
+    """Compatibility helper: one authorized page, never the entire database."""
+    return query_archive_history(user["id"], {"scope": SCOPES[1]})["records"]
 
 
 def render_history(service, user: dict) -> None:
     from modules.excel_handler import dataframe_to_excel_bytes
     from views.scanner import recover_storage
     st.title("Riwayat Arsip")
-    rows = history_rows(user)
-    if not rows:
-        st.info("Belum ada arsip yang dapat ditampilkan untuk akun ini.")
-        return
     left, center, right = st.columns(3)
-    box = left.selectbox("Nomor Boks", ["Semua"] + sorted({str(row["nomor_boks"]) for row in rows}))
-    officer = center.selectbox("Petugas", ["Semua"] + sorted({str(row.get("petugas") or "") for row in rows}))
-    year = right.selectbox("Tahun Dokumen", ["Semua"] + sorted({str(row.get("tahun") or "") for row in rows}))
-    scope = st.selectbox("Status Arsip", ["Terkonfirmasi", "Semua (termasuk draft)", "Terverifikasi", "Menunggu Google Form", "Data lama"])
+    box = left.text_input("Nomor Boks", max_chars=64)
+    officer = center.text_input("Petugas", max_chars=255)
+    year = right.text_input("Tahun Dokumen", max_chars=4)
+    scope = st.selectbox("Status Arsip", list(SCOPES))
     dates = st.checkbox("Filter Tanggal Pengerjaan")
     period = st.date_input("Rentang Tanggal", value=(date.today(), date.today())) if dates else None
-    keyword = st.text_input("Cari Nama Perusahaan atau Alamat", max_chars=200).casefold()
-    filtered = []
-    for row in rows:
-        status = row.get("google_form_status", "LEGACY_UNRECONCILED")
-        if box != "Semua" and row["nomor_boks"] != box:
-            continue
-        if officer != "Semua" and row.get("petugas") != officer:
-            continue
-        if year != "Semua" and str(row.get("tahun")) != year:
-            continue
-        if scope == "Terkonfirmasi" and (status != CONFIRMED or not row.get("nomor_berkas")):
-            continue
-        if scope == "Terverifikasi" and row.get("verification_status") != "TERVERIFIKASI":
-            continue
-        if scope == "Menunggu Google Form" and status not in {"VERIFIED", "BATCH_READY", "SUBMISSION_PENDING", "FORM_OPENED", "SUBMISSION_FAILED", "AUTO_QUEUED", "AUTO_SUBMITTING", "AUTO_UNCERTAIN"}:
-            continue
-        if scope == "Data lama" and status != "LEGACY_UNRECONCILED":
-            continue
-        if keyword and keyword not in f"{row.get('uraian_informasi')} {row.get('alamat')}".casefold():
-            continue
-        if period and len(period) == 2:
-            created = row.get("created_at")
-            try:
-                day = created.date() if hasattr(created, "date") else date.fromisoformat(str(created)[:10])
-            except (TypeError, ValueError):
-                continue
-            if not period[0] <= day <= period[1]:
-                continue
-        filtered.append(row)
-    st.caption(f"{len(filtered)} hardfile sesuai filter. Ekspor mencakup seluruh hasil filter.")
-    frame = export_frame(filtered)
-    st.dataframe(frame, hide_index=True, use_container_width=True)
+    keyword = st.text_input("Cari Nama Perusahaan atau Alamat", max_chars=200)
+    filters = {"nomor_boks": box, "petugas": officer, "tahun": year, "scope": scope, "keyword": keyword}
+    if period and len(period) == 2:
+        filters = {**filters, "start": period[0], "end": period[1]}
+    page = int(st.number_input("Halaman", min_value=1, value=1, step=1))
     try:
-        data = dataframe_to_excel_bytes(frame)
-        st.download_button("Unduh Rekap Excel", data, file_name="rekap_arsip.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        result = query_archive_history(user["id"], filters, page=page, page_size=50)
     except Exception as exc:
-        st.warning("Rekap belum dapat dibuat. Data MySQL tetap tersimpan. Muat ulang halaman untuk mencoba ekspor kembali.")
         show_error(exc)
-    if not filtered:
         return
+    filtered = result["records"]
+    st.caption(f'{result["total"]} hardfile sesuai filter. Halaman {page}; maksimal 50 hardfile per halaman.')
+    if not filtered:
+        st.info("Belum ada arsip yang sesuai filter pada halaman ini.")
+        return
+    st.dataframe(export_frame(filtered), hide_index=True, use_container_width=True)
+    if st.button("Siapkan Rekap Seluruh Hasil Filter"):
+        try:
+            data = dataframe_to_excel_bytes(export_frame(list(export_history_records(user["id"], filters))))
+            st.download_button("Unduh Rekap Excel", data, file_name="rekap_arsip.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        except Exception as exc:
+            st.warning("Rekap belum dapat dibuat. Data MySQL tetap tersimpan. Muat ulang halaman untuk mencoba ekspor kembali.")
+            show_error(exc)
     index = st.selectbox("Lihat Detail Hardfile", list(range(len(filtered))), format_func=lambda index:
                          f"{filtered[index]['nomor_boks']} / {filtered[index].get('nomor_berkas') or 'draft'} · {filtered[index].get('uraian_informasi') or 'Belum dibaca'}")
-    record = filtered[index]
+    try:
+        record = get_history_detail(user["id"], filtered[index]["id"])
+    except Exception as exc:
+        show_error(exc)
+        return
     st.caption(STATUS_LABELS.get(record.get("google_form_status"), record.get("google_form_status", "Data lama")))
     if record.get("google_form_status") == CONFIRMED and record.get("nomor_berkas"):
         if record.get("draft_id") and "drafts" in str(record.get("folder_arsip") or "").replace("\\", "/").split("/"):

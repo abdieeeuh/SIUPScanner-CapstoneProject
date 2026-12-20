@@ -129,7 +129,9 @@ def migrate(backup_dir: Path = Path('.local/backups')) -> Path | None:
             migrate_dispatch(cur)
             from migrations.box_batch import migrate_box_batch
             migrate_box_batch(cur)
-            cur.execute('INSERT IGNORE INTO schema_migrations(version) VALUES(1),(2),(3)')
+            from migrations.reliability import migrate_reliability
+            migrate_reliability(cur)
+            cur.execute('INSERT IGNORE INTO schema_migrations(version) VALUES(1),(2),(3),(4)')
         conn.commit()
     return backup
 

@@ -95,7 +95,7 @@ def test_administrator_legacy_import_is_unreconciled_and_idempotent(legacy):
 def test_duplicate_hints_across_boxes_without_exposing_metadata(legacy):
     from modules.archive_session_manager import ArchiveService
     uid,box=legacy
-    service=ArchiveService()
+    service=ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None)
     session=service.start_session(uid,box+'_new','2015')
     row=service.create_draft(session['id'],uid,str(uuid.uuid4()),document_hash='a'*64)
     hints=service.duplicate_hints(row['id'],uid)

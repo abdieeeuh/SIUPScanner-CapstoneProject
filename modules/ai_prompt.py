@@ -39,14 +39,18 @@ ATURAN ALAMAT:
 - Pastikan alamat tersebut berkaitan dengan perusahaan yang diidentifikasi.
 - Pertahankan nama jalan.
 - Pertahankan nomor bangunan.
-- Pertahankan informasi gedung atau blok.
+- Pertahankan informasi gedung, gang, blok, atau kompleks.
 - Pertahankan RT/RW.
-- Pertahankan kelurahan.
+- Pertahankan dusun, kelurahan atau desa.
 - Pertahankan kecamatan.
 - Pertahankan kabupaten atau kota.
 - Pertahankan provinsi.
 - Pertahankan kode pos apabila tercantum.
-- Gabungkan alamat yang terpisah menjadi beberapa baris apabila jelas merupakan satu alamat.
+- Gabungkan alamat yang terpisah menjadi beberapa baris atau halaman apabila jelas merupakan satu alamat perusahaan yang sama.
+- Baca seluruh baris lanjutan alamat hingga kecamatan, kabupaten/kota, provinsi dan kode pos yang benar-benar tercantum; jangan berhenti pada nama jalan.
+- Penanda Halaman hanyalah batas halaman, bukan akhir alamat.
+- Jika terdapat perusahaan berbeda atau hubungan antarhalaman tidak pasti, jangan menggabungkan alamat mereka.
+- Kembalikan seluruh komponen alamat tersebut dalam satu string alamat, tanpa properti tambahan.
 - Jangan mengambil alamat instansi penerbit dokumen.
 - Jangan mengambil alamat pribadi pemilik apabila berbeda dari alamat usaha.
 - Jangan mengambil alamat notaris.

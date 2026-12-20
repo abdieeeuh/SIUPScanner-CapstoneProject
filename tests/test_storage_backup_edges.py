@@ -285,7 +285,7 @@ def test_consistent_backup_includes_optional_outputs_and_ignores_symlink_files(m
     recap = tmp_path/'recap.xlsx'; recap.write_bytes(b'synthetic recap')
     evaluation = tmp_path/'eval.csv'; evaluation.write_bytes(b'synthetic evaluation')
     conn, cur = connection_boundary()
-    cur.fetchone.side_effect = [{'role': 'admin', 'is_active': True}, {'n': 0}]
+    cur.fetchone.side_effect = [{'role': 'admin', 'is_active': True}, {'n': 0}, {'n': 0}, {'n': 0}]
     cur.fetchall.return_value = []
     with patch.object(backup, 'get_connection', return_value=conn):
         result = backup.build_full_backup_zip(recap, evaluation, root, admin_user_id=1)

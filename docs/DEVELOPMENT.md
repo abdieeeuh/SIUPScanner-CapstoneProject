@@ -1,5 +1,12 @@
 # Audit dan hasil pengembangan — 9 Desember 2026
 
+## Catatan versi terbaru
+
+[Audit dan implementasi 20 Desember 2026](RELIABILITY_2026.md) serta
+[rencana prioritas](COMPREHENSIVE_IMPROVEMENT_PLAN.md) menjadi rujukan perubahan
+sumber terbaru. Bagian bertanggal sebelumnya di bawah tetap catatan historis,
+termasuk hasil benchmark, kondisi repository dan batas verifikasinya pada waktu itu.
+
 Catatan fase 1–6 berikut adalah riwayat implementasi awal. Instalasi model, pengujian dataset, antrean 30 petugas dan pengiriman otomatis ditambahkan pada pembaruan di bagian akhir serta [laporan evaluasi aktual](TRAINING_EVALUATION.md).
 
 ## Hasil audit awal dan prioritas

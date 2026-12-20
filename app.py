@@ -11,7 +11,7 @@ from dotenv import load_dotenv
 import streamlit as st
 
 load_dotenv()
-st.set_page_config(page_title="Arsip Vision", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="Arsip Vision", layout="wide", initial_sidebar_state="auto")
 css = Path(__file__).resolve().parent / "assets/styles.css"
 if css.is_file():
     st.markdown(f"<style>{css.read_text(encoding='utf-8')}</style>", unsafe_allow_html=True)
@@ -28,10 +28,11 @@ def main() -> None:
         render_login()
         return
     with st.sidebar:
-        st.title("Arsip Vision")
-        st.caption(user["full_name"])
+        from views.presentation import render_brand, render_identity
+        render_brand()
+        render_identity(user)
         page = st.radio("Menu Utama", ["Dashboard", "Scan Arsip", "Riwayat Arsip", "Pengaturan"], key="navigation")
-        st.caption("Dokumen dan pembacaan AI tersimpan di server lokal.")
+        st.caption("Dokumen diproses di server instansi. Pengiriman ke Google Form dilakukan setelah data boks siap.")
         if st.button("Keluar"):
             logout()
     if user.get("must_change_password"):
@@ -50,7 +51,7 @@ def main() -> None:
         # Do not migrate/create users or change live data during Streamlit reruns.
         with get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT version FROM schema_migrations WHERE version=3")
+                cur.execute("SELECT version FROM schema_migrations WHERE version=4")
                 if not cur.fetchone():
                     raise ValueError("Skema belum siap. Administrator perlu menjalankan migrasi database sesuai README.")
         service = ArchiveService()

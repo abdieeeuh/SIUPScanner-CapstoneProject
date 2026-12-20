@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 import cv2
 import numpy as np
@@ -63,20 +63,37 @@ def validate_document(raw: bytes, name: str = "") -> dict:
     return {**result, "size_bytes": len(raw)}
 
 
-def load_document_pages(raw: bytes, name: str = "", selected_pages: list[int] | None = None) -> list[Image.Image]:
-    """Decode all pages, or explicitly selected zero-based PDF pages."""
+def iter_document_pages(raw: bytes, name: str = "", selected_pages: list[int] | None = None,
+                        *, pixel_budget: int = MAX_RENDER_PIXELS) -> Iterator[Image.Image]:
+    """Decode one page at a time; callers must release each image before advancing.
+
+    Input and raster budgets remain enforced. A PDF stays open only for the
+    iterator lifetime; closing the generator releases it even after cancellation.
+    """
+    if type(pixel_budget) is not int or pixel_budget < 1:
+        raise ValueError("Batas raster tidak valid.")
     info = validate_document(raw, name)
     indices = list(range(info["page_count"])) if selected_pages is None else list(selected_pages)
     if not indices or len(set(indices)) != len(indices):
         raise ValueError("Pilih halaman dokumen yang berbeda dan tidak kosong.")
-    if any(not isinstance(i, int) or not 0 <= i < info["page_count"] for i in indices):
+    if any(type(i) is not int or not 0 <= i < info["page_count"] for i in indices):
         raise ValueError("Nomor halaman tidak tersedia.")
     if info["format"] == "PDF":
         import pymupdf
         with pymupdf.open(stream=raw, filetype="pdf") as doc:
-            return [_render_page(doc.load_page(i), min(MAX_RENDER_PIXELS, MAX_TOTAL_RENDER_PIXELS // len(indices))) for i in indices]
-    with Image.open(io.BytesIO(raw)) as image:
-        return [ImageOps.exif_transpose(image).convert("RGB")]
+            budget = min(MAX_RENDER_PIXELS, pixel_budget)
+            for index in indices:
+                yield _render_page(doc.load_page(index), budget)
+    else:
+        with Image.open(io.BytesIO(raw)) as image:
+            yield ImageOps.exif_transpose(image).convert("RGB")
+
+
+def load_document_pages(raw: bytes, name: str = "", selected_pages: list[int] | None = None) -> list[Image.Image]:
+    """Compatibility helper; background processing uses lazy page access instead."""
+    count = len(selected_pages) if selected_pages is not None else validate_document(raw, name)["page_count"]
+    budget = min(MAX_RENDER_PIXELS, MAX_TOTAL_RENDER_PIXELS // max(1, count))
+    return list(iter_document_pages(raw, name, selected_pages, pixel_budget=budget))
 
 
 def _render_page(page, pixel_budget: int = MAX_RENDER_PIXELS) -> Image.Image:
@@ -224,6 +241,37 @@ def preprocess_image(pil_img: Image.Image, mode: str = "normal") -> Image.Image:
     result = Image.fromarray(binary).convert("RGB")
     return result
 
+
+
+def prepare_ocr_image(image: Image.Image, mode: str = "normal") -> tuple[Image.Image, dict]:
+    """Choose a light enhancement from a bounded sample, preserving original pixels.
+
+    EXIF orientation is applied during decoding. No unmeasured 90-degree rotation
+    or heavy threshold/deskew is guessed on every page. Explicit difficult-page
+    settings remain available; accuracy of the automatic thresholds needs field
+    evaluation rather than an invented accuracy guarantee.
+    """
+    bounded = image.copy()
+    bounded.thumbnail((4000, 4000))
+    chosen = mode
+    if mode == "normal":
+        sample = bounded.copy()
+        sample.thumbnail((256, 256))
+        pixels = np.asarray(sample.convert("RGB"))
+        gray = cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY)
+        brightness = float(gray.mean())
+        contrast = float(np.percentile(gray, 95) - np.percentile(gray, 5))
+        yellow = float(pixels[:, :, :2].mean() - pixels[:, :, 2].mean())
+        if brightness < 85:
+            chosen = "dark"
+        elif yellow > 25:
+            chosen = "yellowed"
+        elif 5 < contrast < 65:
+            chosen = "faded"
+        sample.close()
+    processed = preprocess_image(bounded, chosen)
+    bounded.close()
+    return processed, {"mode": chosen, "orientation": "EXIF_ORIGINAL", "size": list(processed.size)}
 
 def rotate_image(pil_img: Image.Image, angle_cw: int = 90) -> Image.Image:
     """Rotate image clockwise by *angle_cw* degrees (e.g. 90, 180, 270)."""

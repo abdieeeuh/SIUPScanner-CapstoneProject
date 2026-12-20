@@ -1,6 +1,17 @@
 [browser]
 gatherUsageStats = false
 
+[client]
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#0f766e"
+backgroundColor = "#f5f7fa"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#192b3c"
+font = "sans serif"
+
 [server]
 address = "127.0.0.1"
 enableCORS = true

@@ -1,6 +1,7 @@
 """Existing password + optional TOTP authentication, with server session revalidation."""
 from __future__ import annotations
 
+import time
 import streamlit as st
 from modules import auth_manager as auth
 
@@ -42,14 +43,21 @@ def _finish_login(user: dict) -> None:
 
 
 def render_login() -> None:
-    import time
-    st.title("Arsip Vision")
-    st.caption("Pendataan arsip perusahaan dengan AI lokal")
-    st.markdown("Masuk sekali, atur boks, lalu verifikasi setiap hardfile.")
+    from views.presentation import render_login_visual
     pending = st.session_state.get("pending_2fa_user")
     if pending and time.time() - st.session_state.get("pending_2fa_at", 0) > 300:
         st.session_state.pop("pending_2fa_user", None)
         pending = None
+    left, right = st.columns([1.15, 1], gap='large', vertical_alignment='center')
+    with left:
+        render_login_visual()
+    with right, st.container(key='login-panel'):
+        st.subheader('Masuk ke ruang kerja')
+        st.caption('Gunakan akun petugas yang telah didaftarkan.')
+        _render_login_form(pending)
+
+
+def _render_login_form(pending) -> None:
     if pending:
         with st.form("login_totp"):
             code = st.text_input("Kode Authenticator", max_chars=6)

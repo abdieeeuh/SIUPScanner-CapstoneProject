@@ -101,7 +101,7 @@ def test_autosave_records_errors_without_changing_session_defaults(error):
         patch("modules.auth_manager.validate_session_token", return_value=USER),
     ):
         scanner._autosave(service, USER, 11)
-    service.save_corrections.assert_called_once_with(11, 9, "PT TEST", "Jl. Test", "2016", "RUSAK")
+    service.save_corrections.assert_called_once_with(11, 9, "PT TEST", "Jl. Test", "2016", "RUSAK", expected_version=0)
     service.update_defaults.assert_not_called()
     if error is None:
         assert state["record:11:save_error"] == "" and state["record:11:verified"] is False
@@ -162,7 +162,7 @@ def test_document_page_selection_and_adjustment_enqueue_only_selected_pages():
         app.selectbox(key="record:11:page").set_value(1).run()
         app.select_slider(key="record:11:preview_angle").set_value(90).run()
         assert preview.call_count == 2
-        button(app, "Proses dengan OCR + Gemma").click().run()
+        button(app, "Proses Ulang").click().run()
         check_ok(app)
         queue.enqueue.assert_called_once_with(
             11,
@@ -257,18 +257,19 @@ def test_upload_grouping_creates_hardfiles_without_treating_pages_as_archive_qua
     ):
         save.return_value = {"folder": "synthetic-folder", "document_hash": "hash"}
         service.create_draft.side_effect = [{"id": 11}, {"id": 12}]
+        if not camera:
+            app.session_state['batch_grouping:7:0'] = True
         app.run()
         check_ok(app)
-        if camera:
-            button(app, "Simpan Foto sebagai Hardfile").click().run()
-        else:
+        if not camera:
             app.radio(key="group_mode:0").set_value("Beberapa hardfile").run()
             app.number_input(key="group:0:1").set_value(1).run()
             app.number_input(key="group:0:2").set_value(2).run()
-            button(app, "Simpan Unggahan ke Antrean").click().run()
+            button(app, "Simpan Pengelompokan dan Baca Otomatis").click().run()
         check_ok(app)
         assert service.create_draft.call_count == (1 if camera else 2)
         assert save.call_count == (1 if camera else 2)
+        assert all(call.kwargs['auto_process'] for call in service.create_draft.call_args_list)
         assert len(save.call_args_list[0].args[2]) == (1 if camera else 2)
         assert app.session_state["selected_record"] == 11
         assert app.session_state["upload_generation"] == 1
@@ -287,7 +288,6 @@ def test_corrupt_upload_never_creates_partial_database_record(camera):
         patch("modules.storage_manager.save_draft_documents") as storage,
     ):
         app.run()
-        button(app, "Simpan Foto sebagai Hardfile" if camera else "Simpan Unggahan ke Antrean").click().run()
         check_ok(app)
         assert app.error
         service.create_draft.assert_not_called()

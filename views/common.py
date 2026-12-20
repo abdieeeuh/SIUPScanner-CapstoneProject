@@ -63,6 +63,7 @@ def initialize_record_widgets(state, record: dict) -> None:
         "address": record.get("alamat") or "",
         "year": str(record.get("tahun") or ""),
         "condition": record.get("tingkat_perkembangan") or "BAIK",
+        "version": record.get("row_version", 0),
     }
     for name, value in values.items():
         state.setdefault(f"record:{record['id']}:{name}", value)

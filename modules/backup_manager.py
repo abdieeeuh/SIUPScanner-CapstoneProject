@@ -13,6 +13,7 @@ import os
 from pathlib import Path, PurePosixPath
 import zipfile
 import uuid
+from collections.abc import Mapping
 from modules.db_manager import get_connection
 from modules.storage_manager import STORAGE_ROOT
 
@@ -25,6 +26,7 @@ TABLES = (
     "processing_users",
     "processing_jobs",
     "form_submission_jobs",
+    "processing_requests",
 )
 MAX_UNPACKED = 2 * 1024**3
 
@@ -36,13 +38,7 @@ def _authorize(cur, user_id):
         raise ValueError("Akses administrator diperlukan.")
 
 
-def build_full_backup_zip(
-    excel_path: Path,
-    eval_log_path: Path,
-    storage_root: Path = STORAGE_ROOT,
-    include_files: bool = True,
-    admin_user_id: int | None = None,
-) -> bytes:
+def _backup_snapshot(admin_user_id):
     if os.getenv("ARSIP_MAINTENANCE", "").lower() != "true":
         raise ValueError("Hentikan aplikasi dan aktifkan ARSIP_MAINTENANCE=true untuk backup konsisten.")
     with get_connection() as conn, conn.cursor() as cur:
@@ -50,31 +46,93 @@ def build_full_backup_zip(
         cur.execute("SELECT COUNT(*) AS n FROM user_sessions WHERE expires_at>NOW()")
         if cur.fetchone()["n"]:
             raise ValueError("Cabut seluruh sesi login setelah aplikasi dihentikan sebelum membuat backup.")
+        for table in ("processing_jobs", "form_submission_jobs"):
+            cur.execute(f"SELECT COUNT(*) AS n FROM `{table}` WHERE status='RUNNING'")
+            if cur.fetchone()["n"]:
+                raise ValueError("Hentikan seluruh worker sebelum membuat backup konsisten.")
         cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT")
         dump = {}
         for table in TABLES:
             cur.execute(f"SELECT * FROM `{table}`")
             dump[table] = list(cur.fetchall())
-    members = {"db_dump.json": json.dumps(dump, default=str, ensure_ascii=False).encode()}
-    for path, name in ((excel_path, "rekap_arsip.xlsx"), (eval_log_path, "evaluasi_log.csv")):
-        if path.exists():
-            members[name] = path.read_bytes()
-    if include_files and storage_root.exists():
-        for path in storage_root.rglob("*"):
-            if path.is_file() and not path.is_symlink():
-                members["storage_arsip/" + path.relative_to(storage_root).as_posix()] = path.read_bytes()
-    manifest = {
-        "schema_version": 4,
-        "app": "Arsip Vision",
-        "storage_root": str(storage_root.resolve()),
-        "checksums": {name: hashlib.sha256(raw).hexdigest() for name, raw in members.items()},
-    }
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, raw in members.items():
-            archive.writestr(name, raw)
+    return dump
+
+
+def _check_referenced_originals(dump, storage_root, include_files):
+    from modules.storage_manager import check_storage_consistency
+    for row in dump["arsip_siup"]:
+        folder = row.get("folder_arsip")
+        if not row.get("draft_id"):
+            continue  # Legacy rows without an immutable draft manifest remain identifiable.
+        if not folder or not row.get('file_sha256'):
+            raise ValueError('Draft baru belum memiliki original dan hash referensi lengkap.')
+        if not include_files:
+            raise ValueError("Backup lengkap harus menyertakan dokumen asli yang direferensikan database.")
+        path = Path(folder).resolve()
+        if not path.is_relative_to(storage_root.resolve()):
+            raise ValueError("Dokumen database berada di luar lokasi storage backup.")
+        if check_storage_consistency(path, draft_id=row["draft_id"],
+                                     session_id=row.get("archive_session_id"),
+                                     document_hash=row.get("file_sha256")):
+            raise ValueError("Integritas dokumen asli gagal; backup tidak dapat dinyatakan lengkap.")
+
+
+def _write_backup(sink, excel_path, eval_log_path, storage_root, include_files, admin_user_id):
+    dump = _backup_snapshot(admin_user_id)
+    _check_referenced_originals(dump, storage_root, include_files)
+    checksums = {}
+    with zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED) as archive:
+        raw = json.dumps(dump, default=str, ensure_ascii=False).encode()
+        if len(raw) > 64 * 1024**2:
+            raise ValueError("Dump JSON melebihi batas memori; gunakan backup database native dan storage terkoordinasi.")
+        archive.writestr("db_dump.json", raw)
+        checksums["db_dump.json"] = hashlib.sha256(raw).hexdigest()
+        members = [(path, name) for path, name in
+                   ((excel_path, "rekap_arsip.xlsx"), (eval_log_path, "evaluasi_log.csv")) if path.exists()]
+        if include_files and storage_root.exists():
+            members.extend((path, "storage_arsip/" + path.relative_to(storage_root).as_posix())
+                           for path in storage_root.rglob("*") if path.is_file() and not path.is_symlink())
+        for path, name in members:
+            before = path.stat()
+            digest = hashlib.sha256()
+            with path.open("rb") as source, archive.open(name, "w", force_zip64=True) as target:
+                while chunk := source.read(1024 * 1024):
+                    digest.update(chunk)
+                    target.write(chunk)
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise ValueError("Storage berubah selama backup; hentikan seluruh penulis dan ulangi.")
+            checksums[name] = digest.hexdigest()
+        manifest = {"schema_version": 5, "app": "Arsip Vision",
+                    "storage_root": str(storage_root.resolve()), "checksums": checksums}
         archive.writestr("backup_manifest.json", json.dumps(manifest))
-    return buf.getvalue()
+
+
+def write_full_backup_zip(destination: Path, excel_path: Path, eval_log_path: Path,
+                          storage_root: Path = STORAGE_ROOT, include_files=True, admin_user_id=None):
+    """Create a private backup on disk with bounded original-file buffering, never overwrite."""
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as sink:
+            _write_backup(sink, excel_path, eval_log_path, storage_root, include_files, admin_user_id)
+            sink.flush()
+            os.fsync(sink.fileno())
+        with zipfile.ZipFile(destination) as archive:
+            _validate_backup(archive)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    return destination
+
+
+def build_full_backup_zip(excel_path: Path, eval_log_path: Path, storage_root: Path = STORAGE_ROOT,
+                          include_files=True, admin_user_id=None) -> bytes:
+    """Compatibility download API; scheduled operators should use write_full_backup_zip."""
+    sink = io.BytesIO()
+    _write_backup(sink, excel_path, eval_log_path, storage_root, include_files, admin_user_id)
+    return sink.getvalue()
 
 
 def _validate_backup(archive):
@@ -94,14 +152,18 @@ def _validate_backup(archive):
             "evaluasi_log.csv",
         ) and not name.startswith("storage_arsip/"):
             raise ValueError("Jalur/path backup tidak dikenali.")
+    if archive.getinfo("backup_manifest.json").file_size > 16 * 1024**2 or archive.getinfo("db_dump.json").file_size > 64 * 1024**2:
+        raise ValueError("Metadata backup melebihi batas memori.")
     manifest = json.loads(archive.read("backup_manifest.json"))
-    if manifest.get("schema_version") not in (2, 3, 4):
+    if manifest.get("schema_version") not in (2, 3, 4, 5):
         raise ValueError("Backup lama tidak lengkap untuk restore sesi. Gunakan salinan database utuh.")
     checksums = manifest.get("checksums", {})
     if set(checksums) != set(names) - {"backup_manifest.json"}:
         raise ValueError("Manifest backup tidak lengkap.")
     for name, sha in checksums.items():
-        if hashlib.sha256(archive.read(name)).hexdigest() != sha:
+        with archive.open(name) as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if digest != sha:
             raise ValueError("Checksum backup tidak sesuai.")
     dump = json.loads(archive.read("db_dump.json"))
     if manifest.get("schema_version") == 2:
@@ -109,29 +171,19 @@ def _validate_backup(archive):
             **{name: [] for name in ("processing_users", "processing_jobs", "form_submission_jobs")},
             **dump,
         }
+    if manifest.get('schema_version') in (2, 3, 4):
+        dump = {'processing_requests': [], **dump}
     if set(dump) != set(TABLES) or any(not isinstance(rows, list) for rows in dump.values()):
         raise ValueError("Tabel backup tidak lengkap.")
     return dump
 
 
-def _recap_is_valid(raw: bytes | None) -> bool:
-    if not raw:
-        return False
-    from openpyxl import load_workbook
-    from modules.excel_handler import COLUMNS
-
-    workbook = None
-    try:
-        workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=False)
-        return list(next(workbook.active.iter_rows(values_only=True), ())) == COLUMNS
-    except Exception:
-        return False
-    finally:
-        if workbook is not None:
-            workbook.close()
+def _recap_is_valid(raw: bytes | None, records=None) -> bool:
+    from modules.excel_handler import validate_recap
+    return bool(raw) and validate_recap(raw, records)
 
 
-def _restore_recap(session, source_root, root, outputs):
+def _restore_recap(session, source_root, root, outputs, records=None):
     old_status = session.get("recap_status")
     original = session.get("recap_path")
     rebased = None
@@ -151,7 +203,7 @@ def _restore_recap(session, source_root, root, outputs):
         or old_status in ("READY", "PROCESSING")
     )
     if needs_recap and (
-        old_status == "PROCESSING" or not rebased or not _recap_is_valid(outputs.get(rebased))
+        old_status == "PROCESSING" or not rebased or not _recap_is_valid(outputs.get(rebased), records)
     ):
         changed = {
             **changed,
@@ -204,7 +256,11 @@ def prepare_restore_state(dump: dict, source_root: Path | None, root: Path, outp
     root = Path(root).resolve()
     restored["archive_sessions"] = [
         {
-            **_restore_recap(session, source_root, root, outputs),
+            **_restore_recap(session, source_root, root, outputs, [
+                row for row in restored["arsip_siup"]
+                if row.get("archive_session_id") == session["id"]
+                and row.get("google_form_status") == "SUBMISSION_CONFIRMED"
+            ]),
             "restore_review_required": int(session.get("status") != "COMPLETED"),
         }
         for session in restored["archive_sessions"]
@@ -275,8 +331,23 @@ def prepare_restore_state(dump: dict, source_root: Path | None, root: Path, outp
     return restored
 
 
+class _ArchiveOutputs(Mapping):
+    """Targets are metadata only; original bytes are streamed during restore."""
+    def __init__(self, archive, members):
+        self.archive, self.members = archive, members
+
+    def __iter__(self):
+        return iter(self.members)
+
+    def __len__(self):
+        return len(self.members)
+
+    def __getitem__(self, path):
+        return self.archive.read(self.members[path])
+
+
 def restore_from_backup_zip(
-    zip_bytes: bytes,
+    zip_bytes: bytes | Path,
     excel_path: Path,
     eval_log_path: Path,
     storage_root: Path = STORAGE_ROOT,
@@ -290,7 +361,8 @@ def restore_from_backup_zip(
     if mode != "merge":
         return False, "Restore replace/destruktif dinonaktifkan. Gunakan database pemulihan kosong."
     try:
-        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+        source = io.BytesIO(zip_bytes) if isinstance(zip_bytes, bytes) else zip_bytes
+        with zipfile.ZipFile(source) as archive:
             dump = _validate_backup(archive)
             manifest = json.loads(archive.read("backup_manifest.json"))
             source_root = Path(manifest["storage_root"]).resolve() if manifest.get("storage_root") else None
@@ -301,10 +373,11 @@ def restore_from_backup_zip(
                     target = (root / name[len("storage_arsip/") :]).resolve()
                     if root not in target.parents:
                         raise ValueError("Jalur/path di luar storage.")
-                    outputs[target] = archive.read(name)
+                    outputs[target] = name
             for path, name in ((excel_path, "rekap_arsip.xlsx"), (eval_log_path, "evaluasi_log.csv")):
                 if name in archive.namelist():
-                    outputs[path.resolve()] = archive.read(name)
+                    outputs[path.resolve()] = name
+            outputs = _ArchiveOutputs(archive, outputs)
             dump = prepare_restore_state(dump, source_root, root, outputs)
             if any(target.exists() for target in outputs):
                 raise ValueError("Storage tujuan sudah berisi data; restore tidak akan menimpa file.")
@@ -332,12 +405,29 @@ def restore_from_backup_zip(
                                 + ")"
                             )
                             cur.execute(sql, tuple(row[k] for k in fields))
-                    for target, raw in outputs.items():
+                    for target, name in outputs.members.items():
                         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                         written.append(target)
-                        with os.fdopen(descriptor, "wb") as stream:
-                            stream.write(raw)
+                        with os.fdopen(descriptor, "wb") as stream, archive.open(name) as source:
+                            while chunk := source.read(1024 * 1024):
+                                stream.write(chunk)
+                            stream.flush()
+                            os.fsync(stream.fileno())
+                    _check_referenced_originals(dump, root, True)
+                    # Rebase the nine-column recap too, after database folder paths change.
+                    from modules.excel_handler import rebuild_excel_from_records, validate_recap
+                    for session in dump['archive_sessions']:
+                        if session.get('recap_status') != 'READY' or not session.get('recap_path'):
+                            continue
+                        path = Path(session['recap_path'])
+                        if path not in written:
+                            continue
+                        rows = [row for row in dump['arsip_siup'] if row.get('nomor_boks') == session['box_number']
+                                and row.get('google_form_status') == 'SUBMISSION_CONFIRMED']
+                        rebuild_excel_from_records(rows, path)
+                        if not validate_recap(path, rows, box_number=session['box_number']):
+                            raise ValueError('Rekap hasil pemulihan tidak sesuai metadata database.')
                     cur.execute("DELETE FROM user_sessions")
                     conn.commit()
                 except Exception:

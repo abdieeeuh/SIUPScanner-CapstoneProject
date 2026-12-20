@@ -1,5 +1,10 @@
 # Pembacaan tetap OCR + Gemma lokal
 
+Catatan historis deployment **11 Desember**. Revisi sumber **20 Desember**
+mempertahankan pipeline yang sama dan mengganti tombol awal dengan pembacaan
+otomatis sesudah upload. Lihat [laporan terbaru](RELIABILITY_2026.md); revisi baru
+belum diterapkan pada layanan aktif.
+
 Perubahan diterapkan pada https://70.153.24.128 tanggal **11 Desember 2026**.
 
 ## Alur yang aktif

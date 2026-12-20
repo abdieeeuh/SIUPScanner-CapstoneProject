@@ -16,7 +16,7 @@ def prepared():
     name='dispatch_'+uuid.uuid4().hex[:12]
     with db.get_connection() as c,c.cursor() as q:
         q.execute("INSERT INTO users(username,full_name,password_hash,google_form_officer) VALUES(%s,'Petugas Test','unused','Petugas Test')",(name,));uid=q.lastrowid;c.commit()
-    service=ArchiveService();session=service.start_session(uid,str(int(uuid.uuid4().hex[:8],16)),'2015')
+    service=ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None);session=service.start_session(uid,str(int(uuid.uuid4().hex[:8],16)),'2015')
     # Explicit compatibility fixture; new application sessions use BOX_BATCH.
     with db.get_connection() as c,c.cursor() as q:
         q.execute("UPDATE archive_sessions SET submission_mode='PER_RECORD' WHERE id=%s",(session['id'],));c.commit()

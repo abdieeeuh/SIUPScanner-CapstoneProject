@@ -108,21 +108,32 @@ def test_inactive_admin_cannot_import(provision, tmp_path):
     assert not (folder / "apply-receipt.json").exists()
 
 
-def test_admin_revoked_between_authorization_and_locked_read_cannot_import(provision, tmp_path):
+def test_revocation_serializes_with_authorized_import_and_blocks_next_import(provision, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
     uid, folder, _, _ = provision
     original = auth._admin_allowed
+    started = threading.Event()
+    tasks = []
 
     def revoke_after_check(cur, admin_id):
         allowed = original(cur, admin_id)
-        with db.get_connection() as c, c.cursor() as q:
-            q.execute("UPDATE users SET is_active=0 WHERE id=%s", (uid,))
-            c.commit()
+        def revoke():
+            with db.get_connection() as c, c.cursor() as q:
+                started.set()
+                q.execute("UPDATE users SET is_active=0 WHERE id=%s", (uid,))
+                c.commit()
+        tasks.append(pool.submit(revoke))
+        assert started.wait(2)
         return allowed
 
-    with (
-        patch("modules.officer_provisioning.auth._admin_allowed", side_effect=revoke_after_check),
-        pytest.raises(ValueError, match="administrator aktif"),
-    ):
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with patch("modules.officer_provisioning.auth._admin_allowed", side_effect=revoke_after_check):
+            result = apply_package(folder / "accounts.json", uid, tmp_path / "backups")
+        for task in tasks:
+            task.result(timeout=5)
+    assert result['counts'] == {'CREATED': 2}
+    with pytest.raises(ValueError, match='administrator aktif'):
         apply_package(folder / "accounts.json", uid, tmp_path / "backups")
 
 

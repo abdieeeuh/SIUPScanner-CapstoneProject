@@ -31,7 +31,7 @@ class MySQLWorkflowTests(unittest.TestCase):
                     self.ids.append(cur.lastrowid)
             conn.commit()
         self.user,self.other,self.admin=self.ids
-        self.service=ArchiveService(self.factory,submission_validator=lambda row: None)
+        self.service=ArchiveService(self.factory,submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
     def tearDown(self):
         if not hasattr(self,'factory'):return
         with self.factory() as conn:
@@ -107,7 +107,7 @@ class MySQLWorkflowTests(unittest.TestCase):
                 self.assertEqual(self.service.session(session['id'],self.user)['next_file_number'],40)
                 self.open(row)
             if number==50:
-                self.service=ArchiveService(self.factory,submission_validator=lambda row:None)
+                self.service=ArchiveService(self.factory,submission_validator=lambda row:None, session_validator=lambda user, box: None, document_validator=lambda row: None)
                 self.assertEqual(self.service.records(session['id'],self.user)[-1]['google_form_status'],'FORM_OPENED')
             self.assertEqual(self.service.confirm_submission(row['id'],self.user)['nomor_berkas'],number)
         rows=self.service.records(session['id'],self.user)
@@ -142,7 +142,7 @@ class MySQLWorkflowTests(unittest.TestCase):
         row=self.verified(session)
         def validate(candidate):
             self.assertEqual(candidate['provisional_file_number'],1)
-        service=ArchiveService(self.factory,submission_validator=validate)
+        service=ArchiveService(self.factory,submission_validator=validate, session_validator=lambda user, box: None, document_validator=lambda row: None)
         self.assertEqual(service.prepare_submission(row['id'],self.user)['provisional_file_number'],1)
     def test_same_officer_cannot_start_concurrent_boxes(self):
         results=self.race([lambda:self.service.start_session(self.user,self.prefix,'2015'),

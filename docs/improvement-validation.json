@@ -1,0 +1,74 @@
+{
+  "measured_at": "2026-12-20T15:11:46.145173+00:00",
+  "baseline_commit": "dd613a0",
+  "tests_passed": 921,
+  "subtests_passed": 28,
+  "failed": 0,
+  "skipped": 0,
+  "full_suite_seconds": 118.15,
+  "coverage": {
+    "statement_percent": 93.67034834324554,
+    "statement_covered": 6615,
+    "statement_total": 7062,
+    "branch_percent": 87.31790916880891,
+    "branch_covered": 2038,
+    "branch_total": 2334,
+    "statement_threshold": 90,
+    "statement_gate_passed": true,
+    "pytest_exit_code": 0,
+    "sources": [
+      "app",
+      "benchmarks",
+      "modules",
+      "views",
+      "config",
+      "migrations",
+      "scripts"
+    ]
+  },
+  "environment": {
+    "python": "3.12.16",
+    "database": "MySQL 8.4.13, disposable loopback:13306",
+    "browser": "installed Chromium sandbox, non-root, local fixtures"
+  },
+  "additional_regression_checks": [
+    {
+      "tests_passed": 41,
+      "subtests_passed": 0,
+      "seconds": 17.89,
+      "scope": "browser local fixtures, backup, workflow versions, form validation"
+    },
+    {
+      "tests_passed": 28,
+      "subtests_passed": 0,
+      "seconds": 5.14,
+      "scope": "SQL batch retry/takeover/unfreeze and Streamlit UI after latest-attempt ordering change"
+    },
+    {
+      "tests_passed": 29,
+      "seconds": 1.25,
+      "scope": "launcher schema4 guards and UI; included again in final full suite"
+    },
+    {
+      "tests_passed": 20,
+      "seconds": 0.48,
+      "scope": "legacy queue fingerprint, deferred intent and human version regression; included again in final full suite"
+    }
+  ],
+  "dependency_audit": {
+    "packages": 69,
+    "known_vulnerabilities": 0,
+    "skipped": 0,
+    "matches_deployment_lock": true,
+    "scope": "installed production Python packages, not all OS packages or future resolver results"
+  },
+  "lint": "PASS",
+  "compileall": "PASS",
+  "pip_check": "PASS",
+  "git_diff_check": "PASS",
+  "production_changed": false,
+  "real_google_form_test_submissions": 0,
+  "actual_gemma_benchmark_this_revision": "NOT_RUN",
+  "field_uat": "NOT_RUN",
+  "offsite_backup_enabled": "NOT_CONFIGURED_BY_THIS_CHANGE"
+}

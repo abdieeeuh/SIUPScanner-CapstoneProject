@@ -71,9 +71,11 @@ CREATE TABLE arsip_siup(id INTEGER PRIMARY KEY AUTOINCREMENT, draft_id TEXT UNIQ
  verified_by INTEGER, verified_at TEXT, google_form_status TEXT, google_form_opened_at TEXT,
  submission_confirmed_at TEXT, submission_confirmed_by INTEGER, confirmation_method TEXT,
  remote_response_id TEXT, failure_reason TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
- updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(nomor_boks,nomor_berkas));
+ updated_at TEXT DEFAULT CURRENT_TIMESTAMP, row_version INTEGER DEFAULT 0,
+ duplicate_review TEXT, UNIQUE(nomor_boks,nomor_berkas));
 CREATE TABLE audit_logs(id INTEGER PRIMARY KEY, user_id INTEGER, username TEXT, action TEXT,
  target TEXT, detail TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE processing_requests(record_id INTEGER PRIMARY KEY, status TEXT, failure_reason TEXT);
 """
 
 
@@ -84,7 +86,8 @@ class WorkflowTests(unittest.TestCase):
         conn = sqlite3.connect(self.path)
         conn.executescript(SCHEMA)
         conn.close()
-        self.service = ArchiveService(self.factory, submission_validator=lambda row: None)
+        self.service = ArchiveService(self.factory, submission_validator=lambda row: None,
+            session_validator=lambda user, box: None, document_validator=lambda row: None)
     def tearDown(self):
         self.tmp.cleanup()
     @contextmanager
@@ -196,7 +199,7 @@ class WorkflowTests(unittest.TestCase):
         self.service.prepare_submission(row['id'],1)
         self.service.mark_form_opened(row['id'],1)
         self.service.pause_session(session['id'],1)
-        recovered = ArchiveService(self.factory, submission_validator=lambda row: None)
+        recovered = ArchiveService(self.factory, submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
         self.assertEqual(recovered.sessions(1)[0]['status'],'PAUSED')
         self.assertEqual(recovered.records(session['id'],1)[0]['google_form_status'],'FORM_OPENED')
         recovered.resume_session(session['id'],1)
@@ -275,7 +278,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(self.service.sessions(1)[0]['next_file_number'],40)
                 self.service.prepare_submission(row['id'],1)
                 self.service.mark_form_opened(row['id'],1)
-            if number==50: self.service=ArchiveService(self.factory, submission_validator=lambda row: None)
+            if number==50: self.service=ArchiveService(self.factory, submission_validator=lambda row: None, session_validator=lambda user, box: None, document_validator=lambda row: None)
             self.assertEqual(self.service.confirm_submission(row['id'],1)['nomor_berkas'],number)
         rows=self.service.records(session['id'],1)
         self.assertEqual(len(rows),75)

@@ -115,7 +115,7 @@ def _identity(row: dict) -> dict:
 
 
 def _admin_allowed(cur, admin_user_id: int) -> bool:
-    cur.execute("SELECT role, is_active FROM users WHERE id = %s AND is_active = 1 LIMIT 1", (int(admin_user_id),))
+    cur.execute("SELECT role, is_active FROM users WHERE id = %s AND is_active = 1 AND must_change_password = 0 LIMIT 1 FOR UPDATE", (int(admin_user_id),))
     row = cur.fetchone()
     return bool(row and row["role"] == "admin" and row.get("is_active", 1))
 
@@ -273,6 +273,23 @@ def authenticate_user(username: str, password: str) -> tuple[bool, dict | None, 
     return True, _identity(row), f"Selamat datang, {row['full_name']}."
 
 
+def _unused_totp_counter(secret: str, code: str, last_counter: int | None) -> int | None:
+    """Match an established TOTP step, rejecting every previously consumed step."""
+    clean = re.sub(r"[\s-]+", "", (code or "").strip())
+    if not re.fullmatch(r"[0-9]{6}", clean):
+        return None
+    counter = int(time.time() // 30)
+    try:
+        for candidate in range(counter + 1, max(0, counter - 1) - 1, -1):
+            if (last_counter is None or candidate > last_counter) and hmac.compare_digest(
+                clean, generate_totp_code(secret, candidate * 30)
+            ):
+                return candidate
+    except (ValueError, TypeError, base64.binascii.Error, struct.error):
+        return None
+    return None
+
+
 def verify_user_totp(user_id: int, code: str) -> tuple[bool, str]:
     try:
         with get_connection() as conn:
@@ -281,9 +298,13 @@ def verify_user_totp(user_id: int, code: str) -> tuple[bool, str]:
                 if locked:
                     conn.commit()
                     return False, "Terlalu banyak percobaan 2FA. Coba kembali setelah 15 menit."
-                cur.execute("SELECT totp_secret,totp_enabled FROM users WHERE id = %s AND is_active = 1 LIMIT 1", (int(user_id),))
+                cur.execute("SELECT totp_secret,totp_enabled,totp_last_counter FROM users WHERE id = %s AND is_active = 1 LIMIT 1 FOR UPDATE", (int(user_id),))
                 row = cur.fetchone()
-                valid = bool(row and row["totp_enabled"] and row["totp_secret"] and verify_totp_code(row["totp_secret"], code))
+                counter = (_unused_totp_counter(row["totp_secret"], code, row.get("totp_last_counter"))
+                           if row and row["totp_enabled"] and row["totp_secret"] else None)
+                valid = counter is not None
+                if valid:
+                    cur.execute("UPDATE users SET totp_last_counter = %s WHERE id = %s", (counter, int(user_id)))
                 _record_attempt(cur, key, valid)
             conn.commit()
     except Exception:
@@ -297,7 +318,10 @@ def enable_user_totp(user_id: int, secret: str, code: str) -> tuple[bool, str]:
     try:
         with get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE users SET totp_secret = %s,totp_enabled = 1 WHERE id = %s AND is_active = 1", (secret.strip().upper(), int(user_id)))
+                cur.execute("UPDATE users SET totp_secret = %s,totp_enabled = 1,totp_last_counter = %s WHERE id = %s AND is_active = 1 AND totp_enabled = 0",
+                            (secret.strip().upper(), _unused_totp_counter(secret, code, None), int(user_id)))
+                if cur.rowcount == 0:
+                    return False, "Akun tidak aktif atau Authenticator sudah diaktifkan."
             conn.commit()
     except Exception:
         return False, _DATABASE_ERROR
@@ -312,7 +336,7 @@ def disable_user_totp(user_id: int, password: str) -> tuple[bool, str]:
                 row = cur.fetchone()
                 if not row or not _verify_password(password, row["password_hash"]):
                     return False, "Password tidak sesuai."
-                cur.execute("UPDATE users SET totp_secret = NULL,totp_enabled = 0 WHERE id = %s", (int(user_id),))
+                cur.execute("UPDATE users SET totp_secret = NULL,totp_enabled = 0,totp_last_counter = NULL WHERE id = %s", (int(user_id),))
                 cur.execute("DELETE FROM user_sessions WHERE user_id = %s", (int(user_id),))
             conn.commit()
     except Exception:

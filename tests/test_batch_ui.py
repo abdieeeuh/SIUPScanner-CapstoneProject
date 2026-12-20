@@ -55,7 +55,7 @@ def test_validate_hardfile_saves_and_advances_without_form_dispatch():
     }
     with patch("modules.form_dispatch.FormDispatch") as dispatch:
         _verify_batch_record(service, {"id": 8}, {"id": 7}, {"id": 1}, state)
-    service.verify_record.assert_called_once_with(1, 8, "PT UJI", "Jl. Uji", "2016", "BAIK")
+    service.verify_record.assert_called_once_with(1, 8, "PT UJI", "Jl. Uji", "2016", "BAIK", expected_version=0)
     dispatch.assert_not_called()
     assert state["selected_record"] is None
     assert "record:1:company" not in state

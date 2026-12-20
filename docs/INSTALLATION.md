@@ -1,6 +1,6 @@
 # Instalasi dan pemulihan Arsip Vision
 
-Alur baru memakai validasi per hardfile dan pengiriman batch per boks, dengan skema database versi 3. Pembacaan selalu menggunakan RapidOCR, lalu teks OCR diproses Gemma lokal. Ikuti [alur batch boks](BOX_BATCH_WORKFLOW.md) dan [guide produksi Ubuntu](PRODUCTION_UBUNTU.md); contoh pengukuran OCR sebelumnya tetap merupakan riwayat pengujian.
+Alur baru memakai upload/pembacaan otomatis, validasi per hardfile dan pengiriman batch per boks, dengan skema database **versi 4**. Pembacaan selalu menggunakan RapidOCR, lalu teks OCR diproses Gemma lokal. Ikuti [revisi sumber dan prosedur upgrade/rollback](RELIABILITY_2026.md), [alur batch boks](BOX_BATCH_WORKFLOW.md) dan [guide produksi Ubuntu](PRODUCTION_UBUNTU.md); pengukuran sebelumnya tetap riwayat pengujian.
 
 ## Persiapan
 
@@ -104,7 +104,7 @@ Template berada di `deploy/ollama.service`. Untuk mesin lain, sesuaikan `User`, 
 
 ## RapidOCR untuk Ubuntu 32 GB tanpa GPU
 
-Production memakai RapidOCR + ONNX Runtime CPU. `requirements.txt` tidak memasang Paddle/PyTorch. PaddleOCR tetap tersedia sebagai baseline riset melalui `python -m pip install -r benchmarks/requirements-paddle.txt` dan pilihan eksplisit `OCR_ENGINE=paddle`; aplikasi tidak memuatnya ketika RapidOCR dipilih.
+Production memakai RapidOCR + ONNX Runtime CPU. `requirements.txt` tidak memasang Paddle/PyTorch. Dependensi baseline penelitian dapat dipasang secara terisolasi melalui `benchmarks/requirements-paddle.txt`; produksi menolak `OCR_ENGINE=paddle`. Helper riset tidak menjadi pilihan pembacaan aplikasi.
 
 Default runtime `OCR_ALLOW_DOWNLOAD=false` mencegah unduhan model selama pemrosesan arsip. Siapkan model sekali dengan internet pada tahap instalasi menggunakan gambar sintetis:
 

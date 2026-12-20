@@ -35,7 +35,11 @@ Simpan unggahan ke antrean lokal. Original disimpan tanpa perubahan sebelum pemb
 
 Dokumen asli dan hasil ditampilkan berdampingan. Gunakan zoom, rotasi pratinjau dan navigasi halaman. Pilih halaman relevan bila tidak perlu memproses semuanya; halaman tidak dibuang diam-diam.
 
-Tekan **Proses dengan OCR + Gemma**. Aplikasi selalu menyiapkan gambar, membaca teks dengan **RapidOCR**, lalu memberikan teks tersebut kepada **Gemma lokal** untuk mengisi nama perusahaan dan alamat perusahaan. Tidak ada pilihan metode pembacaan. Bagian **Penyesuaian Gambar (Opsional)** hanya mengatur halaman, kondisi gambar, rotasi, kemiringan dan margin. Mengubah tahun, menyimpan koreksi atau rerun layar tidak menjalankan inferensi ulang.
+Upload atau kamera langsung menyimpan original dan draft, kemudian menjadwalkan pembacaan otomatis. Tidak perlu menekan tombol OCR. Aplikasi menyiapkan gambar, membaca teks dengan **RapidOCR**, lalu memberikan teks kepada **Gemma lokal** untuk mengisi nama perusahaan dan alamat. Jika kapasitas sedang penuh, draft tetap aman dan pembacaan dimulai ketika mendapat giliran. **Proses Ulang** tersedia untuk dokumen sulit. Bagian **Penyesuaian Gambar (Opsional)** mengatur halaman, kondisi, rotasi, kemiringan dan margin. Mengubah tahun, koreksi atau rerun tidak menjalankan inferensi ulang.
+
+Jika tab lain sudah mengubah data, aplikasi menolak penyimpanan versi lama. Salin koreksi yang belum tersimpan, pilih **Muat Versi Terbaru dari Database**, lalu bandingkan dan simpan kembali. Jangan menganggap pesan gagal simpan sebagai data sudah tersimpan. File identik membutuhkan alasan pemeriksaan duplikat sebelum validasi; perusahaan yang sama tetap boleh memiliki dokumen berbeda.
+
+Sebelum pengiriman pertama, finalisasi dapat dibatalkan dengan alasan untuk menambahkan hardfile tertinggal. Sesudah batch mulai dikirim, gunakan rekonsiliasi. Isi jumlah hardfile fisik aktual jika sudah dihitung; estimasi bukan batas boks. [Rincian revisi sumber dan deployment](RELIABILITY_2026.md).
 
 Periksa:
 

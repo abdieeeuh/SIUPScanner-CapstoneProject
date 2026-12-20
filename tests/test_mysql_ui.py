@@ -22,7 +22,7 @@ def test_verification_confirmation_and_next_document(tmp_path, automatic):
     assert db.MYSQL_DATABASE.endswith("_test") and db.MYSQL_PORT != 3306
     username = "ui_" + uuid.uuid4().hex[:12]
     password = secrets.token_urlsafe(24)
-    service = ArchiveService()
+    service = ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None)
     with db.get_connection() as conn, conn.cursor() as cur:
         cur.execute(
             "INSERT INTO users(username,full_name,password_hash,google_form_officer) VALUES(%s,%s,%s,%s)",
@@ -144,7 +144,7 @@ def test_batch_validates_two_hardfiles_before_any_form_and_closes_after_recap(tm
     assert db.MYSQL_DATABASE.endswith("_test") and db.MYSQL_PORT != 3306
     username = "batch_ui_" + uuid.uuid4().hex[:12]
     password = secrets.token_urlsafe(24)
-    service = ArchiveService()
+    service = ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None)
     with db.get_connection() as conn, conn.cursor() as cur:
         cur.execute(
             "INSERT INTO users(username,full_name,password_hash,google_form_officer) VALUES(%s,%s,%s,%s)",
@@ -187,9 +187,12 @@ def test_batch_validates_two_hardfiles_before_any_form_and_closes_after_recap(tm
             app.radio(key="navigation").set_value("Scan Arsip").run()
             first, second = records
             assert not any(widget.label == "Metode Pembacaan" for widget in app.selectbox)
-            assert any(widget.label == "Proses dengan OCR + Gemma" for widget in app.button)
+            assert any(widget.label == "Proses Ulang" for widget in app.button)
             for index, record in enumerate(records):
                 prefix = f"record:{record['id']}:"
+                # This fixture intentionally reuses identical image bytes for two hardfiles.
+                app.text_input(key=f"duplicate_reason:{record['id']}").set_value('Fixture dua hardfile fisik berbeda').run()
+                button(app, 'Simpan Alasan Pengecualian Duplikat').click().run()
                 assert app.text_input(key=prefix + "year").value == "2015"
                 app.text_input(key=prefix + "company").set_value(f"PT UJI BATCH {index + 1}").run()
                 app.text_area(key=prefix + "address").set_value("Jl. Uji Batch No. 1").run()

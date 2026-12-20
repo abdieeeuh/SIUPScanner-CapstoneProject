@@ -196,7 +196,7 @@ def test_launcher_refuses_unmigrated_database_without_starting_children(monkeypa
     ):
         run_local.main()
     spawn.assert_not_called()
-    assert "version=3" in cursor.execute.call_args.args[0]
+    assert "version=4" in cursor.execute.call_args.args[0]
 
 
 @pytest.mark.parametrize("stop_with_signal", [False, True])
@@ -278,8 +278,14 @@ def test_backup_cli_revokes_sessions_and_creates_private_exclusive_file(tmp_path
     monkeypatch.setattr("modules.db_manager.get_connection", connect)
     authorize = Mock()
     monkeypatch.setattr("modules.backup_manager._authorize", authorize)
-    builder = Mock(return_value=b"SYNTHETIC BACKUP")
-    monkeypatch.setattr("modules.backup_manager.build_full_backup_zip", builder)
+    def synthetic_writer(path, *args, **kwargs):
+        import os
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(b"SYNTHETIC BACKUP")
+    builder = Mock(side_effect=synthetic_writer)
+    monkeypatch.setattr("modules.backup_manager.write_full_backup_zip", builder)
     destination = tmp_path / "private" / "backup.zip"
     run_backup(monkeypatch, ["create", str(destination), "--admin-id", "9", "--revoke-sessions"])
     authorize.assert_called_once_with(cursor, 9)
@@ -299,7 +305,7 @@ def test_backup_cli_does_not_revoke_or_create_when_actor_unauthorized(tmp_path, 
     monkeypatch.setattr(
         "modules.backup_manager._authorize", Mock(side_effect=ValueError("Akses administrator diperlukan"))
     )
-    with patch("modules.backup_manager.build_full_backup_zip") as build, pytest.raises(ValueError):
+    with patch("modules.backup_manager.write_full_backup_zip") as build, pytest.raises(ValueError):
         run_backup(
             monkeypatch, ["create", str(tmp_path / "backup.zip"), "--admin-id", "9", "--revoke-sessions"]
         )
@@ -318,6 +324,6 @@ def test_backup_cli_restore_exit_code_and_arguments(tmp_path, monkeypatch, capsy
     with patch("modules.db_manager.get_connection") as connect, pytest.raises(SystemExit) as error:
         run_backup(monkeypatch, ["restore", str(source)])
     assert error.value.code == (0 if ok else 1)
-    assert restore.call_args.args[0] == b"SYNTHETIC ZIP"
+    assert restore.call_args.args[0] == source
     connect.assert_not_called()
     assert "Synthetic restore result" in capsys.readouterr().out

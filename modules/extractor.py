@@ -89,7 +89,17 @@ def _merge_candidates(candidates: list[dict]) -> tuple[dict, list[str]]:
         values = [item["data"][field] for item in candidates if item["data"].get(field)]
         unique = {" ".join(value.casefold().split()) for value in values}
         merged[field] = values[0] if len(unique) == 1 else None
-        if len(unique) > 1:
+        # Prefer a complete *existing* address when every other reading is its
+        # contiguous prefix. Never concatenate unrelated chunk fragments, and
+        # never resolve addresses when company identity itself is ambiguous.
+        if field == "alamat" and len(unique) > 1 and merged.get("nama_perusahaan"):
+            longest = max(values, key=len)
+            complete = " ".join(longest.casefold().split())
+            if all(complete.startswith(value) and
+                   (len(complete) == len(value) or complete[len(value)] in " ,.;")
+                   for value in unique):
+                merged[field] = longest
+        if len(unique) > 1 and merged[field] is None:
             conflicts.append(field)
     return merged, conflicts
 
@@ -151,6 +161,11 @@ def extract_document(ocr_text: str = "", mode: str = "ocr", *, client=None) -> t
     assessment = assess_extraction_confidence(result, ocr_text, metadata["method"])
     return result, {
         **metadata,
+        "extraction_quality": (
+            "MANUAL_REQUIRED" if not candidates else
+            "COMPLETE" if all(result.values()) else
+            "PARTIAL" if any(result.values()) else "EMPTY"
+        ),
         "original_ai_output": candidates,
         "alternatives": candidates,
         "duration_seconds": time.perf_counter() - started,

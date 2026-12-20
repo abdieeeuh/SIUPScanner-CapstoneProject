@@ -59,7 +59,7 @@ class BoxBatchMixin:
         )
         return list(cur.fetchall())
 
-    def finalize_box_data(self, session_id, user_id, physical_complete=False):
+    def finalize_box_data(self, session_id, user_id, physical_complete=False, physical_count=None):
         if physical_complete is not True:
             raise WorkflowError("Konfirmasikan seluruh hardfile fisik sudah didata sebelum finalisasi boks.")
         with self._transaction() as cur:
@@ -92,6 +92,13 @@ class BoxBatchMixin:
             )
             if cur.fetchone():
                 raise WorkflowError("Rekonsiliasi submission sebelumnya sebelum membekukan data boks.")
+            if physical_count is not None and (
+                type(physical_count) is not int or physical_count < 1
+                or physical_count != len([r for r in rows if r["google_form_status"] != "DISCARDED"])
+            ):
+                raise WorkflowError("Jumlah hardfile fisik tidak cocok dengan record tersimpan.")
+            for row in pending:
+                self.document_validator(row)
             for offset, row in enumerate(pending):
                 number = session["next_file_number"] + offset
                 self._check_submission(cur, {**row, "provisional_file_number": number}, user)
@@ -104,6 +111,86 @@ class BoxBatchMixin:
             )
             self._audit(cur, user, "BOX_DATA_FINALIZED", str(session_id), f"records:{len(pending)}")
             return self._session(cur, session_id, user, lock=False)
+
+    def finalization_summary(self, session_id, user_id, physical_count=None):
+        """Read-only review; an estimate is never treated as a physical limit."""
+        with self._transaction() as cur:
+            user = self._user(cur, user_id)
+            session = self._session(cur, session_id, user, lock=False, admin_read=True)
+            cur.execute("SELECT * FROM arsip_siup WHERE archive_session_id=%s ORDER BY queue_order,id", (session_id,))
+            rows = [r for r in cur.fetchall() if r["google_form_status"] != "DISCARDED"]
+        errors, hashes = [], {}
+        for row in rows:
+            try:
+                self.document_validator(row)
+            except (ValueError, OSError, WorkflowError):
+                errors.append({"record_id": row["id"], "message": "Dokumen original atau manifest perlu diperiksa."})
+            digest = row.get('file_sha256') or row.get('document_hash')
+            if digest:
+                hashes.setdefault(digest, []).append(row["id"])
+        validated = sum(r["verification_status"] == "TERVERIFIKASI" for r in rows)
+        return {
+            "box_number": session["box_number"], "total": len(rows), "validated": validated,
+            "unfinished": len(rows) - validated,
+            "potential_duplicate_groups": [ids for ids in hashes.values() if len(ids) > 1],
+            "provisional_numbers": [r.get("provisional_file_number") or session["next_file_number"] + i
+                                    for i, r in enumerate(rows)],
+            "originals_complete": bool(rows) and not errors, "original_errors": errors,
+            "physical_count": physical_count,
+            "physical_count_matches": physical_count is None or (
+                type(physical_count) is int and physical_count > 0 and physical_count == len(rows)),
+        }
+
+    def unfinalize_box(self, session_id, user_id, reason):
+        """Release only a never-dispatched frozen batch, under its parent lock."""
+        if len(str(reason).strip()) < 8:
+            raise WorkflowError("Catat alasan pembatalan finalisasi boks.")
+        with self._transaction() as cur:
+            user = self._user(cur, user_id)
+            session = self._session(cur, session_id, user, admin_read=True)
+            if session.get("workflow_stage") != "FINALIZED" or session["status"] != "ACTIVE":
+                raise WorkflowError("Finalisasi hanya dapat dibatalkan sebelum pengiriman batch dimulai.")
+            members = frozen_batch_members(session, self._batch_rows(cur, session_id))
+            cur.execute(
+                "SELECT j.id FROM form_submission_jobs j JOIN arsip_siup r ON r.id=j.record_id "
+                "WHERE r.archive_session_id=%s LIMIT 1 FOR UPDATE", (session_id,),
+            )
+            if cur.fetchone() or any(r["google_form_status"] != "BATCH_READY" for r in members):
+                raise WorkflowError("Bukti atau antrean pengiriman sudah ada. Gunakan rekonsiliasi.")
+            for row in members:
+                self._update(cur, row["id"], {"provisional_file_number": None, "google_form_status": "VERIFIED"})
+            cur.execute(
+                "UPDATE archive_sessions SET workflow_stage='COLLECTING',batch_id=NULL,"
+                "batch_initial_file_number=NULL,batch_record_count=0,data_finalized_at=NULL,"
+                "data_finalized_by=NULL,batch_dispatch_user_id=NULL,updated_at=NOW() WHERE id=%s", (session_id,),
+            )
+            self._audit(cur, user, "BOX_FINALIZATION_CANCELLED", str(session_id), str(reason).strip()[:400])
+            return self._session(cur, session_id, user, lock=False, admin_read=True)
+
+    def takeover_batch(self, session_id, admin_user_id, reason):
+        """Delegate sending to an administrator without rewriting archival identity."""
+        if len(str(reason).strip()) < 8:
+            raise WorkflowError("Catat alasan pengambilalihan penyelesaian batch.")
+        with self._transaction() as cur:
+            actor = self._user(cur, admin_user_id)
+            if actor["role"] != "admin":
+                raise WorkflowError("Hanya administrator dapat mengambil alih penyelesaian batch.")
+            session = self._session(cur, session_id, actor, admin_read=True)
+            if session.get("submission_mode") != "BOX_BATCH" or session.get("workflow_stage") not in (
+                "FINALIZED", "SUBMITTING", "RECONCILIATION", "FINALIZING", "READY_TO_CLOSE"
+            ) or session["status"] != "ACTIVE":
+                raise WorkflowError("Sesi ini tidak memiliki batch aktif untuk diambil alih.")
+            if session.get("restore_review_required"):
+                raise WorkflowError("Periksa hasil pemulihan sebelum mengambil alih batch.")
+            cur.execute("UPDATE archive_sessions SET batch_dispatch_user_id=%s,updated_at=NOW() WHERE id=%s",
+                        (admin_user_id, session_id))
+            cur.execute(
+                "UPDATE form_submission_jobs j JOIN arsip_siup r ON r.id=j.record_id SET j.user_id=%s "
+                "WHERE r.archive_session_id=%s AND j.status='QUEUED' AND j.attempted_at IS NULL",
+                (admin_user_id, session_id),
+            )
+            self._audit(cur, actor, "BOX_BATCH_TAKEN_OVER", str(session_id), str(reason).strip()[:400])
+            return self._session(cur, session_id, actor, lock=False, admin_read=True)
 
     def _batch_receipt(self, cur, session, row, method, remote_response_id, confirmed_by):
         rows = self._batch_rows(cur, session["id"])
@@ -222,20 +309,17 @@ class BoxBatchMixin:
             raise WorkflowError("Pekerjaan rekap sudah diambil proses lain. Hasil lama tidak diterapkan.")
 
     @staticmethod
-    def _good_recap(path):
-        from openpyxl import load_workbook
-        from modules.excel_handler import COLUMNS
+    def _good_recap(path, records=None, box_number=None):
+        from modules.excel_handler import validate_recap
+        return validate_recap(path, records, box_number=box_number)
 
-        if not path or not Path(path).is_file():
-            return False
-        try:
-            workbook = load_workbook(path, read_only=True)
-            try:
-                return [cell.value for cell in next(workbook.active.rows)] == COLUMNS
-            finally:
-                workbook.close()
-        except Exception:
-            return False
+    @staticmethod
+    def _confirmed_box_rows(cur, box_number):
+        cur.execute(
+            "SELECT * FROM arsip_siup WHERE nomor_boks=%s AND google_form_status='SUBMISSION_CONFIRMED' "
+            "AND nomor_berkas IS NOT NULL ORDER BY nomor_berkas", (box_number,),
+        )
+        return list(cur.fetchall())
 
     def _write_box_outputs(self, session, rows, token):
         from modules import storage_manager as storage
@@ -271,6 +355,8 @@ class BoxBatchMixin:
         staged = Path(name)
         try:
             rebuild_excel_from_records(recap_rows, staged)
+            if not self._good_recap(staged, recap_rows, session["box_number"]):
+                raise WorkflowError("Isi rekap tidak cocok dengan record terkonfirmasi di database.")
         except Exception:
             staged.unlink(missing_ok=True)
             raise
@@ -281,7 +367,7 @@ class BoxBatchMixin:
             user = self._user(cur, user_id)
             session = self._session(cur, session_id, user, admin_read=True)
             missing_ready = session["workflow_stage"] == "READY_TO_CLOSE" and not self._good_recap(
-                session.get("recap_path")
+                session.get("recap_path"), self._confirmed_box_rows(cur, session["box_number"]), session["box_number"]
             )
             if not missing_ready and (
                 session["workflow_stage"] != "FINALIZING" or session["recap_status"] != "FAILED"
@@ -316,7 +402,8 @@ class BoxBatchMixin:
                 for r in members
             ):
                 raise WorkflowError("Masih ada hardfile yang belum selesai.")
-            if not self._good_recap(session.get("recap_path")):
+            if not self._good_recap(session.get("recap_path"),
+                                    self._confirmed_box_rows(cur, session["box_number"]), session["box_number"]):
                 raise WorkflowError("Rekap tidak ditemukan. Pulihkan rekap sebelum menutup boks.")
             cur.execute(
                 "UPDATE archive_sessions SET status='COMPLETED',workflow_stage='CLOSED',completed_at=NOW(),updated_at=NOW() WHERE id=%s",

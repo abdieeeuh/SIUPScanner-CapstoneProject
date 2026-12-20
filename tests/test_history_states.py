@@ -1,6 +1,7 @@
 """History distinguishes box numbering finality, pending receipts and reconciliation."""
 
 from copy import deepcopy
+from contextlib import contextmanager
 from datetime import date, datetime
 from unittest.mock import Mock, patch
 
@@ -45,12 +46,45 @@ def companies(app):
     return list(app.dataframe[0].value["JENIS ARSIP / URAIAN INFORMASI"])
 
 
-def test_officer_history_does_not_show_other_accounts_or_limit_full_exports():
-    rows = [record(), record(2, user_id=8)]
-    with patch("modules.db_manager.get_arsip_records", return_value=rows) as fetch:
-        assert history_rows(OFFICER) == [rows[0]]
-        assert history_rows({"id": 1, "role": "admin"}) == rows
-        assert fetch.call_args_list[0].kwargs == {"limit": None}
+@contextmanager
+def mocked_history(rows):
+    """UI fixture emulates repository responses; SQL authorization has separate tests."""
+    def query(user_id, filters, **pagination):
+        selected = []
+        for row in rows:
+            if any(filters.get(key) and str(row.get(key)) != filters[key] for key in ('nomor_boks', 'petugas', 'tahun')):
+                continue
+            scope, status = filters['scope'], row['google_form_status']
+            if scope == 'Terkonfirmasi' and (status != CONFIRMED or not row['nomor_berkas']):
+                continue
+            if scope == 'Terverifikasi' and row['verification_status'] != 'TERVERIFIKASI':
+                continue
+            if scope == 'Data lama' and status != 'LEGACY_UNRECONCILED':
+                continue
+            if scope == 'Menunggu Google Form' and status not in {'BATCH_READY', 'AUTO_UNCERTAIN', 'AUTO_SUBMITTING'}:
+                continue
+            if filters.get('keyword') and filters['keyword'].casefold() not in f"{row['uraian_informasi']} {row['alamat']}".casefold():
+                continue
+            if filters.get('start'):
+                try:
+                    day = date.fromisoformat(str(row['created_at'])[:10])
+                    if not filters['start'] <= day <= filters['end']:
+                        continue
+                except ValueError:
+                    continue
+            selected.append(row)
+        return {'records': selected, 'total': len(selected)}
+    with patch('views.history.query_archive_history', side_effect=query), \
+         patch('views.history.get_history_detail', side_effect=lambda uid, rid: next(row for row in rows if row['id'] == rid)), \
+         patch('views.history.export_history_records', return_value=iter(rows)):
+        yield
+
+
+def test_officer_history_uses_authorized_sql_page():
+    rows = [record()]
+    with patch("views.history.query_archive_history", return_value={"records": rows}) as fetch:
+        assert history_rows(OFFICER) == rows
+        fetch.assert_called_once_with(7, {"scope": "Semua (termasuk draft)"})
 
 
 def test_partial_box_receipt_export_is_labelled_until_official_number_finalizes():
@@ -62,9 +96,9 @@ def test_partial_box_receipt_export_is_labelled_until_official_number_finalizes(
 
 
 def test_empty_history_has_no_download_or_record_controls():
-    with patch("views.history.history_rows", return_value=[]):
+    with mocked_history([]):
         app = AppTest.from_string(SOURCE).run()
-        assert app.info and not app.dataframe and not app.selectbox and not app.exception
+        assert app.info and not app.dataframe and not app.exception
 
 
 def test_confirmed_history_excludes_partial_batch_receipts_and_pending_records():
@@ -73,7 +107,7 @@ def test_confirmed_history_excludes_partial_batch_receipts_and_pending_records()
         record(2, nomor_berkas=None),
         record(3, google_form_status="BATCH_READY", nomor_berkas=None),
     ]
-    with patch("views.history.history_rows", return_value=rows):
+    with mocked_history(rows):
         app = AppTest.from_string(SOURCE).run()
         assert companies(app) == ["PT CONTOH 1"]
         widget(app, "selectbox", "Status Arsip").set_value("Semua (termasuk draft)").run()
@@ -91,7 +125,7 @@ def test_history_verification_and_legacy_filters_are_independent(scope, expected
         record(2, google_form_status="DRAFT", verification_status="PERLU_DIPERIKSA"),
         record(3, google_form_status="LEGACY_UNRECONCILED"),
     ]
-    with patch("views.history.history_rows", return_value=rows):
+    with mocked_history(rows):
         app = AppTest.from_string(SOURCE).run()
         widget(app, "selectbox", "Status Arsip").set_value(scope).run()
         assert companies(app) == expected
@@ -102,9 +136,9 @@ def test_history_verification_and_legacy_filters_are_independent(scope, expected
 )
 def test_metadata_filters_retain_exact_box_identity_and_matching_account(field, choice):
     rows = [record(), record(2, nomor_boks="427", petugas="Petugas Lain", tahun="2016")]
-    with patch("views.history.history_rows", return_value=rows):
+    with mocked_history(rows):
         app = AppTest.from_string(SOURCE).run()
-        widget(app, "selectbox", field).set_value(choice).run()
+        widget(app, "text_input", field).set_value(choice).run()
         assert companies(app) == ["PT CONTOH 1"]
 
 
@@ -116,13 +150,13 @@ def test_date_filter_handles_old_string_datetime_missing_and_corrupt_timestamps(
         record(4, created_at="not a date"),
         record(5, created_at=None),
     ]
-    with patch("views.history.history_rows", return_value=rows):
+    with mocked_history(rows):
         app = AppTest.from_string(SOURCE).run()
         widget(app, "checkbox", "Filter Tanggal Pengerjaan").check().run()
         widget(app, "date_input", "Rentang Tanggal").set_value((date(2026, 11, 15), date(2026, 11, 15))).run()
         assert companies(app) == ["PT CONTOH 1", "PT CONTOH 2"]
         widget(app, "text_input", "Cari Nama Perusahaan atau Alamat").set_value("tidak ditemukan").run()
-        assert companies(app) == []
+        assert not app.dataframe
         assert not any(item.label == "Lihat Detail Hardfile" for item in app.selectbox)
 
 
@@ -130,13 +164,14 @@ def test_export_failure_preserves_records_and_keeps_historical_detail_available(
     rows = [record(original_ai_output="invalid JSON")]
     before = deepcopy(rows)
     with (
-        patch("views.history.history_rows", return_value=rows),
+        mocked_history(rows),
         patch(
             "modules.excel_handler.dataframe_to_excel_bytes",
             side_effect=RuntimeError("Sensitive database path"),
         ),
     ):
         app = AppTest.from_string(SOURCE).run()
+        widget(app, "button", "Siapkan Rekap Seluruh Hasil Filter").click().run()
         assert companies(app) == ["PT CONTOH 1"]
         assert any("Data MySQL tetap tersimpan" in warning.value for warning in app.warning)
         assert all("Sensitive" not in error.value for error in app.error)
@@ -148,7 +183,7 @@ def test_export_failure_preserves_records_and_keeps_historical_detail_available(
 def test_finalized_record_can_recover_original_storage_without_resubmitting(failure):
     rows = [record(folder_arsip="storage_arsip/drafts/synthetic-id")]
     with (
-        patch("views.history.history_rows", return_value=rows),
+        mocked_history(rows),
         patch("views.scanner.recover_storage") as recover,
     ):
         if failure:
@@ -175,7 +210,7 @@ def test_uncertain_submission_requires_explicit_accountable_reconciliation(outco
     if failure:
         dispatcher.reconcile.side_effect = ValueError("Sesi boks sedang terkunci.")
     with (
-        patch("views.history.history_rows", return_value=rows),
+        mocked_history(rows),
         patch("modules.form_dispatch.FormDispatch", return_value=dispatcher),
     ):
         app = AppTest.from_string(SOURCE).run()
@@ -200,7 +235,7 @@ def test_submission_without_completed_worker_attempt_cannot_be_marked_or_retried
     dispatcher = Mock()
     dispatcher.latest.return_value = job
     with (
-        patch("views.history.history_rows", return_value=rows),
+        mocked_history(rows),
         patch("modules.form_dispatch.FormDispatch", return_value=dispatcher),
     ):
         app = AppTest.from_string(SOURCE).run()

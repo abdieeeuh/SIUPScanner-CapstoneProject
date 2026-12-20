@@ -157,21 +157,22 @@ def test_model_fallback_is_not_counted_as_successful_gemma_experiment(
     result = evaluate.evaluate_manifest(path)
     assert [row["approach_available"] for row in result["measurements"]] == [False]
     assert all(row["efficiency_percent"] is None for row in result["measurements"])
-    assert result["summary"]["ocr"]["extraction_failure_rate"] is None
-    assert result["summary"]["ocr"]["field_completion_rate"] is None
+    assert result["summary"]["ocr"]["extraction_failure_rate"] == 1
+    assert result["summary"]["ocr"]["field_completion_rate"] == 0
 
 
 def test_empty_dataset_summary_does_not_invent_accuracy(tmp_path, local_boundaries):
     path, _ = manifest_file(tmp_path, documents=[])
-    result = evaluate.evaluate_manifest(path)
-    assert result["measurements"] == []
-    for row in result["summary"].values():
+    with pytest.raises(ValueError, match="kosong"):
+        evaluate.evaluate_manifest(path)
+    local_boundaries[0].health_check.assert_not_called()
+    for row in evaluate.summarize([]).values():
         assert row["requested_documents"] == row["available_documents"] == 0
         assert row["field_completion_rate"] is None
         assert row["average_processing_seconds"] is None
 
 
-def test_summary_excludes_unavailable_rows_from_denominators():
+def test_summary_separates_conditional_accuracy_from_all_attempts():
     perfect = evaluate.field_metrics("PT TEST", "PT TEST")
     wrong = evaluate.field_metrics("", "PT TEST")
     rows = [
@@ -193,8 +194,10 @@ def test_summary_excludes_unavailable_rows_from_denominators():
     summary = evaluate.summarize(rows)["ocr"]
     assert summary["requested_documents"] == 2 and summary["available_documents"] == 1
     assert summary["company_exact_match_rate"] == 1
-    assert summary["field_completion_rate"] == 0.5
-    assert summary["average_processing_seconds"] == 3
+    assert summary["field_completion_rate"] == 0.25
+    assert summary["average_processing_seconds"] == 501
+    assert summary["conditional_average_processing_seconds"] == 3
+    assert summary["company_overall_exact_match_rate"] == 0.5
 
 
 @pytest.mark.filterwarnings("ignore:.*found in sys.modules.*:RuntimeWarning")
@@ -267,3 +270,255 @@ def test_empty_ocr_does_not_send_images_or_infer_an_alternate_method(tmp_path, l
     assert len(result["measurements"]) == 1
     assert result["measurements"][0]["approach_available"] is False
     assert result["measurements"][0]["actual_method"] == "manual"
+
+
+@pytest.mark.parametrize("truth", [None, "", "   "])
+def test_missing_ground_truth_is_unscorable_never_a_perfect_match(truth):
+    metrics = evaluate.field_metrics("", truth)
+    assert metrics["score_status"] == "UNSCORABLE"
+    assert metrics["scored"] is False
+    for key in (
+        "exact_match",
+        "normalized_match",
+        "text_similarity",
+        "character_error_rate",
+        "word_error_rate",
+    ):
+        assert metrics[key] is None
+
+
+def test_summary_keeps_failed_jobs_in_overall_denominators():
+    perfect = evaluate.field_metrics("PT TEST", "PT TEST")
+    absent = evaluate.field_metrics("", "PT TEST")
+    rows = [
+        {
+            "requested_mode": "ocr",
+            "approach_available": available,
+            "company": perfect if available else absent,
+            "address": perfect if available else absent,
+            "document_processing_seconds": 2 if available else 4,
+        }
+        for available in (True, False)
+    ]
+    summary = evaluate.summarize(rows)["ocr"]
+    assert summary["processing_availability_rate"] == 0.5
+    assert summary["conditional_extraction_accuracy"] == 1
+    assert summary["overall_extraction_success_rate"] == 0.5
+    assert summary["denominators"]["overall_extraction_success_rate"] == 2
+    assert summary["denominators"]["conditional_extraction_accuracy"] == 1
+    assert summary["field_completion_rate"] == 0.5
+    assert summary["extraction_failure_rate"] == 0.5
+    assert summary["average_processing_seconds"] == 3
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"documents": []},
+        {"documents": "wrong"},
+        {"documents": [None]},
+        {"documents": [{"id": "x", "pages": "one.png", "ground_truth": {}}]},
+    ],
+)
+def test_manifest_structure_rejected_before_model_access(tmp_path, local_boundaries, change):
+    path, _ = manifest_file(tmp_path, **change)
+    with pytest.raises(ValueError):
+        evaluate.evaluate_manifest(path)
+    local_boundaries[0].health_check.assert_not_called()
+
+
+def test_extractor_exception_is_an_observed_failure_not_a_dropped_document(tmp_path, local_boundaries):
+    path, _ = manifest_file(tmp_path)
+    local_boundaries[3].side_effect = TimeoutError("PRIVATE DOCUMENT")
+    result = evaluate.evaluate_manifest(path)
+    assert result["measurements"][0]["processing_status"] == "FAILED"
+    assert result["summary"]["ocr"]["requested_documents"] == 1
+    assert result["summary"]["ocr"]["overall_extraction_success_rate"] == 0
+    assert "PRIVATE DOCUMENT" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "predicted,truth,kwargs",
+    [
+        (1, "real", {}),
+        ("real", 1, {}),
+        ("real", "real", {"scorable": "false"}),
+        ("real", "real", {"hallucination": 1}),
+        ("real", "real", {"human_corrected": "yes"}),
+    ],
+)
+def test_metrics_reject_nontext_or_inferred_annotation_types(predicted, truth, kwargs):
+    with pytest.raises(ValueError):
+        evaluate.field_metrics(predicted, truth, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "manual,assisted", [(True, 1), (1, False), (float("nan"), 1), (1, float("inf")), (1, -1), (None, 1)]
+)
+def test_efficiency_rejects_nonobserved_or_nonfinite_durations(manual, assisted):
+    with pytest.raises(ValueError):
+        evaluate.efficiency(manual, assisted)
+
+
+def test_unknown_reference_denominator_and_human_review_are_explicit():
+    unscorable = evaluate.field_metrics("extracted", None)
+    known = evaluate.field_metrics("Jl. Test", "Jl. Test", hallucination=False, human_corrected=True)
+    summary = evaluate.summarize(
+        [
+            {
+                "requested_mode": "ocr",
+                "approach_available": True,
+                "company": unscorable,
+                "address": known,
+                "document_processing_seconds": 1,
+            }
+        ]
+    )["ocr"]
+    assert summary["overall_extraction_success_rate"] is None
+    assert summary["denominators"]["overall_extraction_success_rate"] == 0
+    assert summary["company_unscorable_documents"] == 1
+    assert summary["company_exact_match_rate"] is None
+    assert summary["address_exact_match_rate"] == 1
+    assert summary["hallucination_rate"] == 0
+    assert summary["human_correction_rate"] == 1
+    assert summary["denominators"]["human_correction_rate"] == 1
+
+
+def test_component_text_coverage_uses_only_explicit_annotations_and_token_boundaries():
+    components = {"building_number": "25", "district": "Wonokromo", "province": None}
+    metrics = evaluate.component_metrics("Jl. TEST 125 Kecamatan Wonokromo", components)
+    assert metrics["building_number"]["text_present"] is False
+    assert metrics["district"]["text_present"] is True
+    assert metrics["province"]["text_present"] is None
+    summary = evaluate.summarize(
+        [
+            {
+                "requested_mode": "ocr",
+                "approach_available": True,
+                "company": evaluate.field_metrics("PT TEST", "PT TEST"),
+                "address": evaluate.field_metrics("Jl TEST", "Jl TEST"),
+                "address_components": metrics,
+                "document_processing_seconds": 1,
+            }
+        ]
+    )["ocr"]
+    assert summary["address_component_metrics"]["district"] == {"surface_text_coverage": 1, "denominator": 1}
+    assert summary["address_component_metrics"]["province"]["denominator"] == 0
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda sample: sample.update(id=12),
+        lambda sample: sample.update(ground_truth=[]),
+        lambda sample: sample.update(ground_truth={"nama_perusahaan": 15, "alamat": None}),
+        lambda sample: sample.update(
+            ground_truth={"nama_perusahaan": {"value": "", "scorable": True}, "alamat": None}
+        ),
+        lambda sample: sample.update(pages=[42]),
+        lambda sample: sample.update(pages=["one.png", "one.png"]),
+        lambda sample: sample.update(pages=["../one.png"]),
+        lambda sample: sample.update(pages=["one.txt"]),
+        lambda sample: sample.update(pages=["/tmp/outside.png"]),
+        lambda sample: sample.update(address_components={"made_up_region": "x"}),
+        lambda sample: sample.update(address_components=[]),
+        lambda sample: sample.update(human_review=[]),
+        lambda sample: sample.update(human_review={"nama_perusahaan": {"hallucination": "yes"}}),
+        lambda sample: sample.update(human_review={"unknown": {}}),
+        lambda sample: sample.update(manual_workflow_seconds=0),
+    ],
+)
+def test_invalid_annotation_or_path_rejected_in_preflight(tmp_path, local_boundaries, mutation):
+    path, data = manifest_file(tmp_path)
+    mutation(data["documents"][0])
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        evaluate.evaluate_manifest(path)
+    local_boundaries[0].health_check.assert_not_called()
+
+
+def test_duplicate_document_ids_and_unknown_preprocessing_rejected(tmp_path, local_boundaries):
+    path, data = manifest_file(tmp_path)
+    data["documents"].append(dict(data["documents"][0]))
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="unik"):
+        evaluate.evaluate_manifest(path)
+    data["documents"] = data["documents"][:1]
+    data["preprocessing"] = "unmeasured-magic"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="preprocessing"):
+        evaluate.evaluate_manifest(path)
+    local_boundaries[0].health_check.assert_not_called()
+
+
+def test_unreadable_page_is_counted_as_failure_without_sensitive_exception_text(tmp_path, local_boundaries):
+    path, _ = manifest_file(tmp_path)
+    (tmp_path / "one.png").write_bytes(b"corrupt private archive")
+    result = evaluate.evaluate_manifest(path)
+    assert result["measurements"][0]["processing_status"] == "FAILED"
+    assert result["summary"]["ocr"]["extraction_failure_rate"] == 1
+    local_boundaries[3].assert_not_called()
+    assert "corrupt private archive" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "budget", ["MAX_PAGE_BYTES", "MAX_DOCUMENT_BYTES", "MAX_PAGE_PIXELS", "MAX_OCR_CHARACTERS"]
+)
+def test_ocr_resource_limit_is_an_observed_failed_job(tmp_path, local_boundaries, monkeypatch, budget):
+    path, _ = manifest_file(tmp_path)
+    monkeypatch.setattr(evaluate, budget, 1)
+    result = evaluate.evaluate_manifest(path)
+    assert result["measurements"][0]["processing_status"] == "FAILED"
+    local_boundaries[3].assert_not_called()
+
+
+def test_actual_format_must_match_extension(tmp_path, local_boundaries):
+    path, _ = manifest_file(tmp_path)
+    Image.new("RGB", (64, 80), "white").save(tmp_path / "one.png", format="JPEG")
+    result = evaluate.evaluate_manifest(path)
+    assert result["measurements"][0]["processing_status"] == "FAILED"
+    local_boundaries[3].assert_not_called()
+
+
+def test_health_exception_is_unavailable_not_a_lost_measurement(tmp_path, local_boundaries):
+    path, _ = manifest_file(tmp_path)
+    local_boundaries[0].health_check.side_effect = ConnectionError("secret endpoint token")
+    result = evaluate.evaluate_manifest(path)
+    assert result["model_info"] == {"available": False, "error_type": "ConnectionError"}
+    assert result["summary"]["ocr"]["processing_availability_rate"] == 0
+    assert "secret endpoint" not in json.dumps(result)
+
+
+def test_annotations_and_ambiguous_reference_are_applied_to_manifest_result(tmp_path, local_boundaries):
+    path, data = manifest_file(tmp_path)
+    data["documents"][0].update(
+        ground_truth={"nama_perusahaan": {"value": None, "scorable": False}, "alamat": "Jl. Test No. 1"},
+        address_components={"street": "Jl. Test", "district": None},
+        human_review={"alamat": {"hallucination": False, "human_corrected": True}},
+    )
+    path.write_text(json.dumps(data))
+    result = evaluate.evaluate_manifest(path)
+    assert result["metrics_version"] == evaluate.METRICS_VERSION
+    assert result["measurements"][0]["company"]["score_status"] == "UNSCORABLE"
+    assert result["measurements"][0]["address_components"]["street"]["text_present"]
+    assert result["summary"]["ocr"]["denominators"]["human_correction_rate"] == 1
+
+
+def test_images_are_closed_before_next_page_opens(tmp_path, local_boundaries, monkeypatch):
+    path, _ = manifest_file(tmp_path)
+    _, reader, _, _ = local_boundaries
+    seen = []
+
+    def read(image):
+        if seen:
+            with pytest.raises(ValueError, match="closed"):
+                seen[-1].getpixel((0, 0))
+        seen.append(image)
+        return "readable OCR", "RapidOCR"
+
+    reader.side_effect = read
+    result = evaluate.evaluate_manifest(path)
+    assert result["measurements"][0]["approach_available"]
+    assert len(seen) == 2
+    with pytest.raises(ValueError, match="closed"):
+        seen[-1].getpixel((0, 0))

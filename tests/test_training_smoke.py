@@ -308,3 +308,47 @@ def test_resume_does_not_repeat_image_preprocessing_or_ocr(tmp_path, monkeypatch
     run_evaluation(path, output, client=fake_client(), extractor=extract)
     assert local_ocr.call_count == before == 1
     load.assert_not_called()
+
+
+def test_smoke_failed_jobs_remain_in_scorable_and_completion_denominators(tmp_path, monkeypatch):
+    path, data = manifest(tmp_path)
+    data["samples"].append({**data["samples"][0], "id": "sample-002"})
+    path.write_text(json.dumps(data))
+    calls = []
+
+    def extract(text, mode, client):
+        calls.append(True)
+        if len(calls) == 2:
+            raise TimeoutError("PRIVATE VALUE")
+        return {"uraian_informasi": "PT TEST", "alamat": "Jl. Test"}, {"method": "ocr_gemma"}
+
+    result = run_evaluation(path, tmp_path / "r.json", client=fake_client(), extractor=extract)
+    summary = result["summary"]["ocr"]
+    assert summary["available_samples"] == 1
+    assert summary["scored_fields"] == 2
+    assert summary["company_overall_exact_match_rate"] == 0.5
+    assert summary["processing_availability_rate"] == 0.5
+    assert summary["field_completion_rate"] == 0.5
+    assert result["measurements"][1]["processing_status"] == "FAILED"
+    assert "PRIVATE VALUE" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"samples": [None]},
+        {"samples": "bad"},
+        {"source_directory": None},
+        {"samples": [{"id": "x", "pages": "one.jpeg"}]},
+    ],
+)
+def test_smoke_malformed_manifest_never_accesses_model(tmp_path, change):
+    from unittest.mock import Mock
+
+    path, data = manifest(tmp_path)
+    data.update(change)
+    path.write_text(json.dumps(data))
+    client = Mock()
+    with pytest.raises(ValueError):
+        run_evaluation(path, tmp_path / "r.json", client=client)
+    client.health_check.assert_not_called()

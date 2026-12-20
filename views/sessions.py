@@ -159,6 +159,21 @@ def render_controls(service, user: dict, session: dict, records: list[dict]) -> 
     if st.session_state.pop(f"reset_physical:{session['id']}", False):
         st.session_state[f"finalize_physical:{session['id']}"] = False
     physical = st.checkbox("Seluruh hardfile fisik sudah didata", key=f"finalize_physical:{session['id']}")
+    actual = st.number_input("Jumlah Hardfile Fisik Aktual (0 jika belum dihitung)", min_value=0,
+                             step=1, key=f"actual_physical:{session['id']}")
+    if physical:
+        try:
+            summary = service.finalization_summary(session['id'], user['id'], physical_count=int(actual) or None)
+            if isinstance(summary, dict):
+                st.write({key: summary[key] for key in ('box_number','total','validated','unfinished','provisional_numbers')})
+                if not summary['originals_complete']:
+                    st.warning("Original atau manifest belum lengkap. Periksa Riwayat Arsip sebelum finalisasi.")
+                if summary['potential_duplicate_groups']:
+                    st.warning("Terdapat file identik. Pastikan alasan pengecualian duplikat telah dicatat.")
+                if not summary['physical_count_matches']:
+                    st.warning("Jumlah hardfile fisik berbeda dari record tersimpan.")
+        except Exception as exc:
+            show_error(exc)
     st.caption(
         "Finalisasi membekukan data dan urutan. Pengiriman Google Form baru dimulai setelah tombol Kirim Boks ditekan."
     )
@@ -168,7 +183,10 @@ def render_controls(service, user: dict, session: dict, records: list[dict]) -> 
         key=f"finalize_box:{session['id']}",
     ):
         try:
-            service.finalize_box_data(session["id"], user["id"], physical_complete=physical)
+            kwargs = {'physical_complete': physical}
+            if actual:
+                kwargs['physical_count'] = int(actual)
+            service.finalize_box_data(session["id"], user["id"], **kwargs)
             st.session_state.pop("selected_record", None)
             flash("Data boks difinalisasi. Periksa ringkasan dan mulai pengiriman batch saat siap.")
         except Exception as exc:

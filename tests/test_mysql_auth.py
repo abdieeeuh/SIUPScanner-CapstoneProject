@@ -165,7 +165,9 @@ class MySQLAuthTests(unittest.TestCase):
     def test_totp_authentication_is_persistently_rate_limited(self):
         secret = auth.generate_totp_secret()
         self.assertTrue(auth.enable_user_totp(self.officer_id, secret, auth.generate_totp_code(secret))[0])
-        self.assertTrue(auth.verify_user_totp(self.officer_id, auth.generate_totp_code(secret))[0])
+        self.assertFalse(auth.verify_user_totp(self.officer_id, auth.generate_totp_code(secret))[0])
+        with patch.object(auth.time, 'time', return_value=__import__('time').time() + 30):
+            self.assertTrue(auth.verify_user_totp(self.officer_id, auth.generate_totp_code(secret))[0])
         for _ in range(5):
             self.assertFalse(auth.verify_user_totp(self.officer_id, 'invalid')[0])
         self.assertFalse(auth.verify_user_totp(self.officer_id, auth.generate_totp_code(secret))[0])

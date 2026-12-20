@@ -184,23 +184,35 @@ def build_boks_zip_bytes(
     into an in-memory ZIP archive ready for download.
     Returns None if the boks directory has no files.
     """
-    boks_dir = boks_dir_path(nomor_boks, root)
-    if not boks_dir.exists() or not boks_dir.is_dir():
-        return None
-
-    members = sorted(boks_dir.rglob("*"))
-    if any(p.is_symlink() for p in members):
-        raise ValueError("Tautan simbolik tidak dapat dimasukkan ke paket arsip.")
-    files = [p for p in members if p.is_file()]
+    roots = [boks_dir_path(nomor_boks, root), final_box_path(nomor_boks, root)]
+    files = []
+    for directory in roots:
+        if not directory.exists():
+            continue
+        members = sorted(directory.rglob("*"))
+        if any(item.is_symlink() for item in members):
+            raise ValueError("Tautan simbolik tidak dapat dimasukkan ke paket arsip.")
+        for manifest in directory.rglob("metadata.json"):
+            if check_storage_consistency(manifest.parent):
+                raise ValueError("Integritas dokumen boks perlu diperiksa sebelum mengunduh.")
+        files.extend(item for item in members if item.is_file())
     if not files:
         return None
-
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
         for file_path in files:
-            arcname = file_path.relative_to(boks_dir.parent).as_posix()
-            zf.write(file_path, arcname=arcname)
+            archive.write(file_path, arcname=file_path.relative_to(Path(root).resolve()).as_posix())
     return buf.getvalue()
+
+
+def final_box_path(nomor_boks: str, root: Path = STORAGE_ROOT) -> Path:
+    """Canonical originals location; keep historical recap location compatible."""
+    import hashlib
+    box = sanitize(str(nomor_boks))
+    if not box:
+        raise ValueError("Nomor boks tidak valid.")
+    key = f"BOKS-{box}-{hashlib.sha256(str(nomor_boks).encode()).hexdigest()[:8]}"
+    return _safe_child(Path(root), key)
 
 
 # Persistent draft storage: internal identity precedes official archive numbering.
@@ -248,6 +260,8 @@ def save_draft_documents(
     import json
     from uuid import UUID
     identifier = str(UUID(str(draft_id)))
+    if not re.fullmatch(r'[1-9][0-9]*', str(session_id)):
+        raise ValueError('Identitas sesi tidak valid.')
     folder = _safe_child(Path(root), 'drafts', str(session_id), identifier)
     if not documents:
         raise ValueError('Tambahkan setidaknya satu dokumen asli.')
@@ -260,15 +274,23 @@ def save_draft_documents(
     manifest = {'draft_id': identifier, 'session_id': str(session_id), 'state': 'DRAFT', 'documents': entries}
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     metadata = folder / 'metadata.json'
+    if metadata.is_symlink():
+        raise ValueError('Manifest tidak boleh berupa tautan simbolik.')
     if metadata.exists():
         existing = json.loads(metadata.read_text(encoding='utf-8'))
-        if existing.get('documents') != entries:
+        _manifest_entries(existing)
+        if (existing.get('documents') != entries or existing.get('draft_id') != identifier
+                or str(existing.get('session_id')) != str(session_id)):
             raise ValueError('Dokumen asli draft sudah tersimpan dan tidak dapat ditimpa.')
     for entry, (_, raw) in zip(entries, documents):
         target = _safe_child(Path(root), 'drafts', str(session_id), identifier, entry['filename'])
         try:
             with target.open('xb') as stream:
+                import os
+                os.fchmod(stream.fileno(), 0o600)
                 stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
         except FileExistsError:
             if hashlib.sha256(target.read_bytes()).hexdigest() != entry['sha256']:
                 raise ValueError('Isi dokumen tersimpan berbeda. Periksa pemulihan penyimpanan.')
@@ -296,23 +318,17 @@ def finalize_draft_documents(
     if isinstance(nomor_berkas, bool) or int(nomor_berkas) < 1:
         raise ValueError('Nomor berkas final tidak valid.')
     source = _safe_child(Path(root), 'drafts', str(session_id), identifier)
-    box = sanitize(str(nomor_boks))
-    if not box:
-        raise ValueError('Nomor boks tidak valid.')
-    # The hash avoids collisions between physical box identities sanitized alike.
-    import hashlib
-    box_key = f'BOKS-{box}-{hashlib.sha256(str(nomor_boks).encode()).hexdigest()[:8]}'
-    target = _safe_child(Path(root), box_key, f'BERKAS-{int(nomor_berkas):04d}')
+    target = _safe_child(final_box_path(nomor_boks, root), f'BERKAS-{int(nomor_berkas):04d}')
     if target.exists():
         metadata = json.loads((target / 'metadata.json').read_text(encoding='utf-8'))
         if metadata.get('draft_id') != identifier:
             raise ValueError('Folder final telah digunakan hardfile lain.')
-        if check_storage_consistency(target):
+        if check_storage_consistency(target, draft_id=identifier, session_id=session_id):
             raise ValueError('Integritas dokumen final perlu diperiksa.')
         metadata = {**metadata, 'state': 'CONFIRMED', 'nomor_boks': str(nomor_boks), 'nomor_berkas': int(nomor_berkas)}
         _atomic_json(target / 'metadata.json', metadata)
         return target
-    if not source.exists() or check_storage_consistency(source):
+    if not source.exists() or check_storage_consistency(source, draft_id=identifier, session_id=session_id):
         raise ValueError('Draft tidak ditemukan atau integritas penyimpanan bermasalah.')
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.rename(source, target)
@@ -321,21 +337,83 @@ def finalize_draft_documents(
     return target
 
 
-def check_storage_consistency(folder: str | Path) -> list[str]:
-    """Return integrity findings without deleting or modifying any original."""
+def _file_hash(path: Path) -> str:
+    import hashlib
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _manifest_entries(metadata: dict) -> list[dict]:
+    from uuid import UUID
+    if not isinstance(metadata, dict) or str(UUID(metadata["draft_id"])) != metadata["draft_id"]:
+        raise ValueError("Identitas draft tidak valid.")
+    if not re.fullmatch(r"[1-9][0-9]*", str(metadata["session_id"])):
+        raise ValueError("Identitas sesi tidak valid.")
+    entries = metadata["documents"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Manifest dokumen kosong.")
+    names = set()
+    for entry in entries:
+        name = entry["filename"]
+        if (not re.fullmatch(r"original_[0-9]+\.(jpg|jpeg|png|pdf)", name)
+                or name in names or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+                or type(entry["size_bytes"]) is not int or entry["size_bytes"] < 1):
+            raise ValueError("Entri manifest tidak valid.")
+        names.add(name)
+    return entries
+
+
+def check_storage_consistency(folder: str | Path, *, draft_id=None, session_id=None,
+                              document_hash=None) -> list[str]:
+    """Verify immutable originals and optional database identity without mutations."""
     import hashlib
     import json
     path = Path(folder)
     findings = []
     try:
-        metadata = json.loads((path / 'metadata.json').read_text(encoding='utf-8'))
-        for entry in metadata['documents']:
-            filename = entry['filename']
+        if path.is_symlink() or (path / "metadata.json").is_symlink():
+            raise ValueError("Tautan simbolik tidak diperbolehkan.")
+        metadata = json.loads((path / "metadata.json").read_text(encoding="utf-8"))
+        entries = _manifest_entries(metadata)
+        if ((draft_id is not None and str(draft_id) != metadata["draft_id"])
+                or (session_id is not None and str(session_id) != str(metadata["session_id"]))):
+            raise ValueError("Identitas manifest tidak sesuai database.")
+        hashes = [entry["sha256"] for entry in entries]
+        combined = hashes[0] if len(hashes) == 1 else hashlib.sha256("".join(hashes).encode()).hexdigest()
+        if document_hash is not None and document_hash != combined:
+            raise ValueError("Hash kelompok tidak sesuai database.")
+        for entry in entries:
+            filename = entry["filename"]
             target = _safe_child(path, filename)
             if not target.is_file():
-                findings.append(f'Dokumen asli hilang: {filename}')
-            elif hashlib.sha256(target.read_bytes()).hexdigest() != entry['sha256']:
-                findings.append(f'Hash dokumen berbeda: {filename}')
-    except (OSError, ValueError, KeyError, TypeError):
-        findings.append('Manifest penyimpanan tidak dapat diverifikasi.')
+                findings.append(f"Dokumen asli hilang: {filename}")
+            elif _file_hash(target) != entry["sha256"]:
+                findings.append(f"Hash dokumen berbeda: {filename}")
+            elif target.stat().st_size != entry["size_bytes"]:
+                findings.append(f"Ukuran dokumen berbeda: {filename}")
+        actual = {item.name for item in path.iterdir() if item.name != "metadata.json"}
+        if actual - {entry["filename"] for entry in entries}:
+            findings.append("Terdapat file yang tidak tercatat pada manifest.")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        findings.append("Manifest penyimpanan tidak dapat diverifikasi.")
+    return findings
+
+
+def find_orphan_documents(records: list[dict], root: Path = STORAGE_ROOT) -> list[dict]:
+    """Read-only reconciliation report. Never delete data after a failed DB save."""
+    expected = {Path(row["folder_arsip"]).resolve() for row in records if row.get("folder_arsip")}
+    findings = []
+    candidates = {manifest.parent for manifest in Path(root).rglob("metadata.json")}
+    candidates.update(path for path in (Path(root) / "drafts").glob("*/*") if path.is_dir())
+    candidates.update(path for path in Path(root).glob("BOKS-*/BERKAS-*") if path.is_dir())
+    for candidate in sorted(candidates):
+        folder = candidate.resolve()
+        issues = check_storage_consistency(folder)
+        if folder not in expected:
+            findings.append({"folder": str(folder), "status": "ORPHAN", "findings": issues})
+        elif issues:
+            findings.append({"folder": str(folder), "status": "INVALID", "findings": issues})
+    for folder in expected:
+        if not folder.is_relative_to(Path(root).resolve()) or not folder.is_dir():
+            findings.append({"folder": str(folder), "status": "MISSING_OR_OUTSIDE_ROOT", "findings": []})
     return findings

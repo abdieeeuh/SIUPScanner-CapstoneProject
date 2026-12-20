@@ -18,12 +18,16 @@ from modules.box_batch_manager import BoxBatchMixin
 
 
 class ArchiveService(BoxBatchMixin, SubmissionMixin):
-    def __init__(self, connection_factory=None, submission_validator=None):
+    def __init__(self, connection_factory=None, submission_validator=None, *,
+                 session_validator=None, document_validator=None):
         if connection_factory is None:
             from modules.db_manager import get_connection
             connection_factory = get_connection
         self.connection_factory = connection_factory
         self.submission_validator = submission_validator or validate_form_record
+        from modules.workflow_validation import validate_original_record, validate_session_form
+        self.session_validator = session_validator or validate_session_form
+        self.document_validator = document_validator or validate_original_record
 
     @contextmanager
     def _transaction(self):
@@ -93,7 +97,7 @@ class ArchiveService(BoxBatchMixin, SubmissionMixin):
     def _update(cur, record_id, fields):
         # Keys are exclusively static dictionaries owned by this service.
         sql = ','.join(f'{key}=%s' for key in fields)
-        cur.execute('UPDATE arsip_siup SET ' + sql + ',updated_at=CURRENT_TIMESTAMP WHERE id=%s',
+        cur.execute('UPDATE arsip_siup SET ' + sql + ',row_version=row_version+1,updated_at=CURRENT_TIMESTAMP WHERE id=%s',
                     (*fields.values(), record_id))
 
     @staticmethod
@@ -109,6 +113,7 @@ class ArchiveService(BoxBatchMixin, SubmissionMixin):
             raise WorkflowError('Estimasi hardfile harus bilangan positif atau dikosongkan.')
         with self._transaction() as cur:
             user = self._user(cur, user_id)
+            self.session_validator(user, box)
             # Serialize starts by the same officer; generated unique columns also guard cross-user races.
             cur.execute('SELECT id FROM users WHERE id=%s FOR UPDATE', (user_id,))
             cur.fetchone()
@@ -166,7 +171,7 @@ class ArchiveService(BoxBatchMixin, SubmissionMixin):
             return list(cur.fetchall())
 
     def create_draft(self, session_id: int, user_id: int, draft_id: str, folder: str = '',
-                     document_hash: str = '') -> dict:
+                     document_hash: str = '', *, auto_process: bool = False) -> dict:
         try:
             draft_id=str(uuid.UUID(draft_id))
         except (ValueError,TypeError,AttributeError) as exc:
@@ -195,7 +200,13 @@ class ArchiveService(BoxBatchMixin, SubmissionMixin):
                          str(folder),document_hash or None))
             row_id=cur.lastrowid
             self._audit(cur,user,'DRAFT_CREATED',str(row_id))
-            return self._fetch_record(cur,row_id)
+            row = self._fetch_record(cur,row_id)
+            if auto_process:
+                # Intent and draft commit together; queue capacity never loses an upload.
+                from modules.processing_requests import persist_request
+                self.document_validator(row)
+                persist_request(cur, row, user_id)
+            return row
 
     def save_extraction(self, record_id: int, user_id: int, fields: dict, metadata: dict,
                         ocr_text: str = '') -> dict:
@@ -217,7 +228,8 @@ class ArchiveService(BoxBatchMixin, SubmissionMixin):
             self._audit(cur,user,'EXTRACTION_SAVED',str(row['id']))
             return self._fetch_record(cur,row['id'])
 
-    def _corrections(self, record_id, user_id, company, address, year, condition, verified):
+    def _corrections(self, record_id, user_id, company, address, year, condition, verified,
+                     expected_version=None):
         year=valid_year(year)
         condition=valid_condition(condition)
         if not isinstance(company,str) or not isinstance(address,str):
@@ -229,21 +241,44 @@ class ArchiveService(BoxBatchMixin, SubmissionMixin):
             user,session,row=self._locked_record(cur,record_id,user_id)
             self._active(session)
             self._editable(row)
-            self._update(cur,row['id'],{'uraian_informasi':company,'alamat':address,'tahun':year,
+            if expected_version is not None and (type(expected_version) is not int
+                    or expected_version != row.get('row_version', 0)):
+                raise WorkflowError('Data telah berubah pada tab lain atau selesai dibaca AI. '
+                                    'Muat versi terbaru sebelum menyimpan; koreksi tab ini tetap ditampilkan.')
+            if verified and row.get('file_sha256'):
+                cur.execute("SELECT id FROM arsip_siup WHERE id<>%s AND file_sha256=%s "
+                            "AND google_form_status<>'DISCARDED' LIMIT 1", (row['id'], row['file_sha256']))
+                if cur.fetchone():
+                    try:
+                        review = json.loads(row.get('duplicate_review') or '{}')
+                    except (TypeError, ValueError):
+                        review = {}
+                    if review.get('document_hash') != row['file_sha256'] or not review.get('reason'):
+                        raise WorkflowError('File identik berpotensi duplikat. Catat alasan pengecualian '
+                                            'setelah memeriksa hardfile sebelum validasi.')
+            before = {key: row.get(key) for key in ('uraian_informasi', 'alamat', 'tahun', 'tingkat_perkembangan')}
+            after = dict(zip(before, (company, address, year, condition)))
+            if not verified and before == after:
+                return row
+            self._update(cur,row['id'],{**after,
                 'tingkat_perkembangan':condition,'verification_status':'TERVERIFIKASI' if verified else 'PERLU_DIPERIKSA',
                 'google_form_status':'VERIFIED' if verified else 'DRAFT','verified_by':user_id if verified else None})
+            cur.execute("UPDATE processing_requests SET status='CANCELLED',failure_reason='Koreksi manusia dipertahankan' "
+                        "WHERE record_id=%s AND status='WAITING'", (row['id'],))
             cur.execute('UPDATE arsip_siup SET verified_at=' +
                         ('CURRENT_TIMESTAMP' if verified else 'NULL') + ' WHERE id=%s',(row['id'],))
-            self._audit(cur,user,'RECORD_VERIFIED' if verified else 'CORRECTIONS_SAVED',str(row['id']))
+            self._audit(cur,user,'RECORD_VERIFIED' if verified else 'CORRECTIONS_SAVED',str(row['id']),
+                        json.dumps({'before': before, 'after': after, 'source_version': row.get('row_version', 0)},
+                                   ensure_ascii=False))
             return self._fetch_record(cur,row['id'])
 
     def save_corrections(self, record_id: int, user_id: int, company: str, address: str,
-                         year: str, condition: str) -> dict:
-        return self._corrections(record_id,user_id,company,address,year,condition,False)
+                         year: str, condition: str, *, expected_version: int | None = None) -> dict:
+        return self._corrections(record_id,user_id,company,address,year,condition,False,expected_version)
 
     def verify_record(self, record_id: int, user_id: int, company: str, address: str,
-                      year: str, condition: str) -> dict:
-        return self._corrections(record_id,user_id,company,address,year,condition,True)
+                      year: str, condition: str, *, expected_version: int | None = None) -> dict:
+        return self._corrections(record_id,user_id,company,address,year,condition,True,expected_version)
 
     def update_defaults(self, session_id: int, user_id: int, year: str, condition: str | None = None) -> dict:
         year,condition=valid_year(year),valid_condition(condition,optional=True)
@@ -426,3 +461,19 @@ class ArchiveService(BoxBatchMixin, SubmissionMixin):
                             (row['id'], row['uraian_informasi'].strip().lower(), row['alamat'].strip().lower(), row['tahun']))
                 potential = cur.fetchone()['n']
             return {'exact_files': int(exact), 'similar_metadata': int(potential)}
+
+    def review_duplicate(self, record_id: int, user_id: int, reason: str, *, expected_version: int) -> dict:
+        if not isinstance(reason, str) or not 8 <= len(reason.strip()) <= 1000:
+            raise WorkflowError('Alasan pemeriksaan duplikat wajib 8–1000 karakter.')
+        with self._transaction() as cur:
+            user, session, row = self._locked_record(cur, record_id, user_id)
+            self._active(session)
+            self._editable(row)
+            if type(expected_version) is not int or expected_version != row.get('row_version', 0):
+                raise WorkflowError('Versi draft telah berubah; muat ulang sebelum memeriksa duplikat.')
+            if not row.get('file_sha256'):
+                raise WorkflowError('Hash original belum tersedia untuk pemeriksaan duplikat.')
+            review = {'document_hash': row['file_sha256'], 'reason': reason.strip(), 'reviewed_by': user_id}
+            self._update(cur, record_id, {'duplicate_review': json.dumps(review, ensure_ascii=False)})
+            self._audit(cur, user, 'DUPLICATE_REVIEWED', str(record_id), json.dumps(review, ensure_ascii=False))
+            return self._fetch_record(cur, record_id)

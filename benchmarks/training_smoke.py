@@ -18,7 +18,17 @@ import tempfile
 import threading
 import time
 
-from benchmarks.evaluate import field_metrics
+from benchmarks.evaluate import (
+    METRICS_VERSION,
+    component_metrics,
+    field_metrics,
+    processing_status,
+    read_ocr_paths,
+    summarize as summarize_metrics,
+    validate_annotations,
+    validate_pages,
+    validate_reference,
+)
 
 FIELDS = ("nama_perusahaan", "alamat")
 MODES = ("ocr",)
@@ -35,49 +45,48 @@ def discover_images(directory: Path) -> list[Path]:
 
 
 def _page_path(source: Path, value: str) -> Path:
-    relative = Path(value)
-    path = (source / relative).resolve()
-    if (
-        relative.is_absolute()
-        or source not in path.parents
-        or any(part == "__MACOSX" or part.startswith("._") for part in relative.parts)
-        or path.suffix.lower() not in ALLOWED
-        or not path.is_file()
-    ):
-        raise ValueError("Halaman manifest tidak aman, tidak didukung, atau tidak tersedia.")
-    return path
+    return validate_pages(source, [value])[0]
 
 
 def load_manifest(path: Path) -> dict:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if data.get("approved_for_local_testing") is not True:
+    if not isinstance(data, dict) or data.get("approved_for_local_testing") is not True:
         raise ValueError("Manifest memerlukan izin nyata melalui approved_for_local_testing=true.")
     if data.get("split") != "development_smoke":
         raise ValueError("Dokumen contoh ini menggunakan split development_smoke, bukan test set penelitian.")
-    source = Path(data.get("source_directory", "")).resolve()
-    if not source.is_dir() or not data.get("samples"):
+    if not isinstance(data.get("source_directory"), str) or not data["source_directory"].strip():
+        raise ValueError("Direktori dan sampel manifest wajib tersedia.")
+    source = Path(data["source_directory"]).resolve()
+    samples = data.get("samples")
+    if not source.is_dir() or not isinstance(samples, list) or not samples:
         raise ValueError("Direktori dan sampel manifest wajib tersedia.")
     identifiers = []
-    for item in data["samples"]:
-        if not isinstance(item.get("id"), str) or not item["id"].strip() or not item.get("pages"):
+    for item in samples:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"].strip():
             raise ValueError("Setiap sampel memerlukan ID dan halaman.")
         identifiers.append(item["id"])
-        for page in item["pages"]:
-            _page_path(source, page)
+        validate_pages(source, item.get("pages"))
         references = item.get("reference", {})
-        if set(references) != set(FIELDS):
+        if not isinstance(references, dict) or set(references) != set(FIELDS):
             raise ValueError("Dua referensi field wajib tersedia; tandai ambigu sebagai scorable=false.")
         for reference in references.values():
-            if (
-                not isinstance(reference, dict)
-                or not isinstance(reference.get("scorable"), bool)
-                or (reference["scorable"] and not isinstance(reference.get("value"), str))
-                or (reference["scorable"] and not reference["value"].strip())
-            ):
+            if not isinstance(reference, dict) or type(reference.get("scorable")) is not bool:
                 raise ValueError("Format referensi manual belum lengkap.")
+            validate_reference(reference)
+        validate_annotations(item)
     if len(identifiers) != len(set(identifiers)):
         raise ValueError("ID sampel harus unik.")
     return {**data, "source_directory": str(source)}
+
+
+def _source_hashes(manifest: dict) -> dict:
+    source = Path(manifest["source_directory"])
+    hashes = {}
+    for sample in manifest["samples"]:
+        for name in sample["pages"]:
+            with _page_path(source, name).open("rb") as stream:
+                hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
 
 
 def write_private_json(path: Path, value: dict) -> None:
@@ -144,56 +153,58 @@ class ResourceSampler:
 
 
 def summarize(measurements: list[dict]) -> dict:
-    summary = {}
-    for mode in tuple(dict.fromkeys(row["requested_mode"] for row in measurements)) or MODES:
-        rows = [r for r in measurements if r["requested_mode"] == mode]
-        available = [r for r in rows if r["approach_available"]]
-        scored = [value for row in available for value in row["fields"].values() if value["scored"]]
-        timings = [row["inference_seconds"] for row in available]
-        company = [
-            row["fields"]["nama_perusahaan"]
-            for row in available
-            if row["fields"]["nama_perusahaan"]["scored"]
+    """Share v2 denominators with research evaluator, including failed attempts."""
+    converted = [
+        {
+            **row,
+            "company": row["fields"]["nama_perusahaan"],
+            "address": row["fields"]["alamat"],
+            "document_processing_seconds": row.get("document_processing_seconds", row["inference_seconds"]),
+        }
+        for row in measurements
+    ]
+    summary = summarize_metrics(converted)
+    for mode, values in summary.items():
+        rows = [row for row in measurements if row["requested_mode"] == mode]
+        scored = [v for row in rows for v in row["fields"].values() if v["scored"]]
+        conditional = [
+            v for row in rows if row["approach_available"] for v in row["fields"].values() if v["scored"]
         ]
-        addresses = [row["fields"]["alamat"] for row in available if row["fields"]["alamat"]["scored"]]
+        timings = [row["inference_seconds"] for row in rows]
+        available_timings = [row["inference_seconds"] for row in rows if row["approach_available"]]
         summary[mode] = {
+            **values,
             "requested_samples": len(rows),
-            "available_samples": len(available),
+            "available_samples": values["available_documents"],
             "scored_fields": len(scored),
-            "company_exact_match_rate": sum(m["exact_match"] for m in company) / len(company)
-            if company
+            "conditional_scored_fields": len(conditional),
+            "address_text_similarity_mean": values["address_similarity"],
+            "address_character_error_rate_mean": values["address_character_error_rate"],
+            "address_word_error_rate_mean": values["address_word_error_rate"],
+            "exact_match_rate_scorable_fields": sum(v["exact_match"] for v in conditional) / len(conditional)
+            if conditional
             else None,
-            "company_normalized_match_rate": sum(m["normalized_match"] for m in company) / len(company)
-            if company
-            else None,
-            "address_exact_match_rate": sum(m["exact_match"] for m in addresses) / len(addresses)
-            if addresses
-            else None,
-            "address_text_similarity_mean": sum(m["text_similarity"] for m in addresses) / len(addresses)
-            if addresses
-            else None,
-            "address_character_error_rate_mean": sum(m["character_error_rate"] for m in addresses)
-            / len(addresses)
-            if addresses
-            else None,
-            "address_word_error_rate_mean": sum(m["word_error_rate"] for m in addresses) / len(addresses)
-            if addresses
-            else None,
-            "exact_match_rate_scorable_fields": sum(m["exact_match"] for m in scored) / len(scored)
-            if scored
-            else None,
-            "normalized_match_rate_scorable_fields": sum(m["normalized_match"] for m in scored) / len(scored)
-            if scored
-            else None,
-            "field_completion_rate": sum(bool(v) for row in available for v in row["result"].values())
-            / (2 * len(available))
-            if available
+            "normalized_match_rate_scorable_fields": sum(v["normalized_match"] for v in conditional)
+            / len(conditional)
+            if conditional
             else None,
             "mean_inference_seconds": sum(timings) / len(timings) if timings else None,
             "maximum_inference_seconds": max(timings) if timings else None,
-            "hallucination_rate": None,
-            "human_correction_rate": None,
-            "note": "Small development smoke sample; ambiguous manual references are excluded. No research accuracy claim.",
+            "conditional_mean_inference_seconds": sum(available_timings) / len(available_timings)
+            if available_timings
+            else None,
+            "denominators": {
+                **values["denominators"],
+                "exact_match_rate_scorable_fields": len(conditional),
+                "normalized_match_rate_scorable_fields": len(conditional),
+                "mean_inference_seconds": len(timings),
+                "maximum_inference_seconds": len(timings),
+                "conditional_mean_inference_seconds": len(available_timings),
+                "address_text_similarity_mean": values["denominators"]["address_similarity"],
+                "address_character_error_rate_mean": values["denominators"]["address_character_error_rate"],
+                "address_word_error_rate_mean": values["denominators"]["address_word_error_rate"],
+            },
+            "note": "Development smoke only. Conditional accuracy excludes unavailable jobs; overall metrics include failures. Ambiguous references are UNSCORABLE. No research accuracy claim.",
         }
     return summary
 
@@ -226,37 +237,14 @@ def ocr_runtime_metadata() -> dict:
     }
 
 
-def _read_ocr(pages, preprocess_image) -> dict:
-    started = time.perf_counter()
-    try:
-        from modules.ocr_engine import run_ocr_with_metadata
-
-        readings = [run_ocr_with_metadata(preprocess_image(page, mode="normal")) for page in pages]
-        if any(label != "RapidOCR" for _, label in readings):
-            raise RuntimeError("Backend OCR tidak sesuai RapidOCR.")
-        result = {
-            "text": "\n\n".join(text for text, _ in readings),
-            "engines": [label for _, label in readings],
-            "error_type": None,
-        }
-    except Exception as exc:
-        result = {"text": "", "engines": [], "error_type": type(exc).__name__}
-    return {**result, "seconds": time.perf_counter() - started}
-
-
-def _score_fields(fields: dict, references: dict) -> dict:
+def _score_fields(fields: dict, references: dict, review: dict | None = None) -> dict:
     return {
-        key: {
-            "scored": references[key]["scorable"],
-            **(
-                field_metrics(
-                    fields.get("uraian_informasi" if key == "nama_perusahaan" else key),
-                    references[key]["value"],
-                )
-                if references[key]["scorable"]
-                else {}
-            ),
-        }
+        key: field_metrics(
+            fields.get("uraian_informasi" if key == "nama_perusahaan" else key),
+            references[key].get("value"),
+            scorable=references[key]["scorable"],
+            **(review or {}).get(key, {}),
+        )
         for key in FIELDS
     }
 
@@ -274,7 +262,7 @@ def run_evaluation(
     from config.settings import get_settings
     from modules.ai_client import get_ai_client
     from modules.extractor import extract_document
-    from modules.preprocessor import load_document_pages, preprocess_image
+    from modules.preprocessor import preprocess_image
 
     manifest_path, output_path = Path(manifest_path), Path(output_path)
     manifest = load_manifest(manifest_path)
@@ -285,14 +273,13 @@ def run_evaluation(
         raise ValueError("Manifest baru hanya mendukung RapidOCR + Gemma lokal.")
     engine = client or get_ai_client()
     extract = extractor or extract_document
-    model = engine.health_check()
+    try:
+        model = engine.health_check()
+    except Exception as exc:
+        model = {"available": False, "error_type": type(exc).__name__}
     source = Path(manifest["source_directory"])
     manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    source_hashes = {
-        name: hashlib.sha256(_page_path(source, name).read_bytes()).hexdigest()
-        for sample in manifest["samples"]
-        for name in sample["pages"]
-    }
+    source_hashes = _source_hashes(manifest)
     settings = {**asdict(get_settings()), "ocr_runtime": ocr_runtime_metadata()}
     signature = hashlib.sha256(
         json.dumps(
@@ -307,6 +294,7 @@ def run_evaluation(
         ).encode()
     ).hexdigest()
     result = {
+        "metrics_version": METRICS_VERSION,
         "evaluation_type": "development_smoke",
         "evaluation_unit": manifest.get("evaluation_unit", "source_image"),
         "pipeline_contract": PIPELINE_CONTRACT,
@@ -329,7 +317,8 @@ def run_evaluation(
     if resume and output_path.exists():
         previous = json.loads(output_path.read_text(encoding="utf-8"))
         if (
-            previous.get("run_signature") != signature
+            previous.get("metrics_version") != METRICS_VERSION
+            or previous.get("run_signature") != signature
             or previous.get("pipeline_contract") != PIPELINE_CONTRACT
             or any(row.get("requested_mode") != "ocr" for row in previous.get("measurements", []))
         ):
@@ -345,11 +334,7 @@ def run_evaluation(
             continue
         ocr = result["ocr"].get(sample["id"])
         if ocr is None:
-            pages = []
-            for name in sample["pages"]:
-                path = _page_path(source, name)
-                pages.extend(load_document_pages(path.read_bytes(), path.name))
-            ocr = _read_ocr(pages, preprocess_image)
+            ocr = read_ocr_paths(validate_pages(source, sample["pages"]), preprocess_image)
             result = {**result, "ocr": {**result["ocr"], sample["id"]: ocr}}
             write_private_json(output_path, result)
         started = time.perf_counter()
@@ -360,7 +345,13 @@ def run_evaluation(
                     {"method": "manual", "warnings": ["OCR belum terbaca; isi data secara manual."]},
                 )
             else:
-                fields, metadata = extract(ocr["text"], mode="ocr", client=engine)
+                try:
+                    fields, metadata = extract(ocr["text"], mode="ocr", client=engine)
+                except Exception as exc:
+                    fields, metadata = (
+                        {},
+                        {"method": "manual", "warnings": [f"Ekstraksi gagal: {type(exc).__name__}"]},
+                    )
         elapsed = time.perf_counter() - started
         row = {
             "sample_id": sample["id"],
@@ -369,7 +360,13 @@ def run_evaluation(
             "approach_available": metadata["method"] == "ocr_gemma" and bool(model.get("available")),
             "actual_ocr_engines": ocr["engines"],
             "result": fields,
-            "fields": _score_fields(fields, sample["reference"]),
+            "fields": _score_fields(fields, sample["reference"], sample.get("human_review")),
+            "processing_status": processing_status(
+                metadata["method"] == "ocr_gemma" and bool(model.get("available")), fields
+            ),
+            "address_components": component_metrics(
+                fields.get("alamat"), sample.get("address_components", {})
+            ),
             "inference_seconds": elapsed,
             "ocr_seconds": ocr["seconds"],
             "document_processing_seconds": elapsed + ocr["seconds"],
@@ -397,33 +394,46 @@ def rescore_results(manifest_path: Path, output_path: Path) -> dict:
     """Apply independently reviewed references without rerunning or changing AI outputs."""
     manifest = load_manifest(manifest_path)
     result = json.loads(Path(output_path).read_text(encoding="utf-8"))
-    source = Path(manifest["source_directory"])
-    source_hashes = {
-        name: hashlib.sha256(_page_path(source, name).read_bytes()).hexdigest()
-        for sample in manifest["samples"]
-        for name in sample["pages"]
-    }
+    source_hashes = _source_hashes(manifest)
     if result.get("source_sha256") != source_hashes:
         raise ValueError("Dokumen sumber berubah; hasil inferensi lama tidak dapat diberi skor ulang.")
-    references = {sample["id"]: sample["reference"] for sample in manifest["samples"]}
+    samples = {sample["id"]: sample for sample in manifest["samples"]}
+    rows = []
     for row in result["measurements"]:
-        if row["sample_id"] not in references:
+        if row["sample_id"] not in samples:
             raise ValueError("Sampel hasil tidak tersedia dalam referensi yang ditinjau.")
-        fields = {}
-        for key in FIELDS:
-            reference = references[row["sample_id"]][key]
-            prediction = row["result"].get("uraian_informasi" if key == "nama_perusahaan" else key)
-            fields[key] = {
-                "scored": reference["scorable"],
-                **(field_metrics(prediction, reference["value"]) if reference["scorable"] else {}),
+        sample = samples[row["sample_id"]]
+        rows.append(
+            {
+                **row,
+                "fields": _score_fields(row["result"], sample["reference"], sample.get("human_review")),
+                "address_components": component_metrics(
+                    row["result"].get("alamat"), sample.get("address_components", {})
+                ),
             }
-        row["fields"] = fields
-    result["inference_manifest_sha256"] = result.get("inference_manifest_sha256", result["manifest_sha256"])
-    result["reference_manifest_sha256"] = hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest()
-    result["reference_review_note"] = manifest.get("annotation_status")
-    result["summary"] = summarize(result["measurements"])
-    write_private_json(Path(output_path), result)
-    return result
+        )
+    history = {
+        "metrics_version": result.get("metrics_version", "legacy-v1"),
+        "summary": result.get("summary"),
+        "reference_manifest_sha256": result.get("reference_manifest_sha256", result.get("manifest_sha256")),
+        "field_scores": [
+            {"sample_id": row["sample_id"], "requested_mode": row["requested_mode"], "fields": row["fields"]}
+            for row in result["measurements"]
+        ],
+    }
+    rescored = {
+        **result,
+        "metrics_version": METRICS_VERSION,
+        "rescored_at": datetime.now(timezone.utc).isoformat(),
+        "inference_manifest_sha256": result.get("inference_manifest_sha256", result["manifest_sha256"]),
+        "reference_manifest_sha256": hashlib.sha256(Path(manifest_path).read_bytes()).hexdigest(),
+        "reference_review_note": manifest.get("annotation_status"),
+        "measurements": rows,
+        "scoring_history": [*result.get("scoring_history", []), history],
+        "summary": summarize(rows),
+    }
+    write_private_json(Path(output_path), rescored)
+    return rescored
 
 
 def main():

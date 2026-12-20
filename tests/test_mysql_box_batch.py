@@ -26,7 +26,7 @@ def box(tmp_path):
         )
         uid = q.lastrowid
         c.commit()
-    service = ArchiveService()
+    service = ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None)
     session = service.start_session(uid, str(int(uuid.uuid4().hex[:12], 16)), "2015", 75, "BAIK")
     with (
         patch("modules.google_form_handler.officer_choices", return_value=("Petugas A",)),
@@ -117,7 +117,7 @@ def test_75_collection_freeze_retry40_restart50_atomic_numbers_and_recap(box):
         dispatch._record_result(job["id"], receipt(job))
         dispatch.finalize(job["id"])
         if number == 50:
-            service = ArchiveService()
+            service = ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None)
             dispatch = FormDispatch(service, transport="browser")
             assert service.session(session["id"], uid)["default_year"] == "2015"
         if number < 75:

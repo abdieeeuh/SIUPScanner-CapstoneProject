@@ -1,5 +1,10 @@
 # Pengiriman Google Form melalui browser
 
+Revisi sumber 20 Desember menambahkan urutan attempt persisten, pemulihan status
+lokal setelah crash, dan delegasi admin tercatat tanpa mengganti snapshot petugas.
+Kegagalan attempt lama tidak diterapkan pada retry baru. Tidak ada klaim exactly-once
+remote atau respons produksi baru. [Implementasi dan batas bukti](RELIABILITY_2026.md).
+
 Browser produksi dijalankan sebagai akun non-root dengan `chromium_sandbox=True`. Kegagalan sandbox ditangani sebelum klik dan tidak diturunkan otomatis ke mode tanpa sandbox. Uji browser nyata pada CI/server harus memakai akun non-root. Pada deployment 11 Desember 2026, halaman lokal berhasil dibuka dengan sandbox dan pembatasan systemd yang sama dengan service. [Laporan deployment](DEPLOYMENT_70.153.24.128.md).
 
 Pada sesi BOX_BATCH baru, transport ini hanya dijalankan worker setelah seluruh hardfile diverifikasi, data boks dibekukan dan petugas memulai batch. Menyimpan validasi per hardfile tidak mengirim Google Form. Lihat [alur batch boks](BOX_BATCH_WORKFLOW.md). API transport di bawah tetap mendukung sesi PER_RECORD lama untuk recovery.

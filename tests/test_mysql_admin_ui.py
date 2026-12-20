@@ -18,11 +18,13 @@ def admin_fixture():
             q.execute('INSERT INTO users(username,full_name,password_hash,role,google_form_officer) VALUES(%s,%s,%s,%s,%s)',('ad_'+key+suffix,'Petugas Test '+suffix,'unused',role,'Petugas Uji'))
             ids.append(q.lastrowid)
         q.execute("INSERT INTO arsip_siup(user_id,petugas,uraian_informasi,alamat,tahun,nomor_boks,nomor_berkas) VALUES(%s,'Petugas Test','PT UI REPORT','Jl. Test','2015',%s,1)",(ids[0],'box_'+key));c.commit()
-    other_session=ArchiveService().start_session(ids[1],'inactive_'+key,'2015')
+    other_session=ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None).start_session(ids[1],'inactive_'+key,'2015')
     with db.get_connection() as c,c.cursor() as q:
         q.execute('UPDATE users SET is_active=0 WHERE id=%s',(ids[1],));c.commit()
     token=auth.create_user_session(ids[0])
-    try:yield ids[0],token,other_session
+    try:
+        with patch('modules.google_form_handler.officer_choices', return_value=('Petugas Uji',)):
+            yield ids[0],token,other_session
     finally:
         with db.get_connection() as c,c.cursor() as q:
             q.execute('DELETE FROM peminjaman_arsip WHERE arsip_id IN (SELECT id FROM arsip_siup WHERE user_id IN (%s,%s))',tuple(ids))
@@ -78,7 +80,7 @@ def test_session_start_defaults_pause_resume_and_empty_finalization_guard_ui(adm
     next(w for w in app.number_input if w.label.startswith('Estimasi Hardfile')).set_value(75)
     next(w for w in app.button if w.label=='Mulai Sesi Boks').click().run()
     assert not app.exception
-    service=ArchiveService();session=service.sessions(uid)[0]
+    service=ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None);session=service.sessions(uid)[0]
     assert session['default_year']=='2015'
     app.radio(key='navigation').set_value('Scan Arsip').run()
     next(w for w in app.text_input if w.label.startswith('Ubah Tahun Default')).set_value('2016')
@@ -101,7 +103,7 @@ def test_explicit_upload_groups_three_images_as_two_hardfiles(admin_fixture,tmp_
     from views.scanner import _add_groups
     from modules.storage_manager import save_draft_documents
     uid,_,_=admin_fixture
-    service=ArchiveService();session=service.start_session(uid,'group_'+uuid.uuid4().hex[:8],'2015')
+    service=ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None);session=service.start_session(uid,'group_'+uuid.uuid4().hex[:8],'2015')
     buf=io.BytesIO();Image.new('RGB',(64,80),'white').save(buf,format='PNG')
     docs=[(f'page{i}.png',buf.getvalue()) for i in range(3)]
     def local_save(sid,did,documents):return save_draft_documents(sid,did,documents,root=tmp_path)

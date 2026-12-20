@@ -1,0 +1,52 @@
+{
+  "measured_at": "2026-12-20T15:40:24.760511+00:00",
+  "tests_passed": 927,
+  "subtests_passed": 28,
+  "failed": 0,
+  "skipped": 0,
+  "elapsed_seconds": 125.81,
+  "coverage": {
+    "statement_percent": 93.66680678156088,
+    "statement_covered": 6685,
+    "statement_total": 7137,
+    "branch_percent": 87.20238095238095,
+    "branch_covered": 2051,
+    "branch_total": 2352,
+    "statement_threshold": 90,
+    "statement_gate_passed": true,
+    "pytest_exit_code": 0,
+    "sources": [
+      "app",
+      "benchmarks",
+      "modules",
+      "views",
+      "config",
+      "migrations",
+      "scripts"
+    ]
+  },
+  "visual_checks": {
+    "target_viewports": [
+      "1440x1000",
+      "390x844"
+    ],
+    "rendered_captures": 18,
+    "scenarios": "login,active,empty,partial,error,permission,paused,longname,loading; synthetic local data",
+    "caption_minimum_contrast": 5.612087675974424,
+    "keyboard_navigation": "PASS",
+    "horizontal_overflow": false,
+    "production_uat": "NOT_RUN"
+  },
+  "dependencies": {
+    "audited_packages": 69,
+    "known_vulnerabilities": 0,
+    "skipped": 0
+  },
+  "production_configuration_changed": false,
+  "database": "disposable MySQL8 port13306",
+  "google_form_production_submissions": 0,
+  "review_findings_fixed": [
+    "legacy confirmedprogress",
+    "captionopacitycontrast"
+  ]
+}

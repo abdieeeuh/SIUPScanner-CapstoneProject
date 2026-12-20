@@ -1,0 +1,23 @@
+[Unit]
+Description=Arsip Vision full database and original-file backup (offline maintenance required)
+After=arsip-vision-db.service
+Requires=arsip-vision-db.service
+# Deliberately opt-in. Operator stops UI/AI/Form services and creates this marker.
+ConditionPathExists=/run/arsip-vision/full-backup-maintenance-approved
+[Service]
+Type=oneshot
+User=arsipvision
+WorkingDirectory=/srv/arsip-vision
+EnvironmentFile=/srv/arsip-vision/.env
+EnvironmentFile=/etc/arsip-vision/full-backup.env
+Environment=ARSIP_MAINTENANCE=true
+Environment=BACKUP_GPG_HOME=/var/lib/arsip-vision-backup/gnupg
+ExecStart=/srv/arsip-vision/.venv/bin/python -m scripts.scheduled_backup
+StateDirectory=arsip-vision-backup
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/backups/arsip-vision/full /mnt/arsip-backup

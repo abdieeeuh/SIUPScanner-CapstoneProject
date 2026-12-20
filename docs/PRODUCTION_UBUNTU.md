@@ -1,5 +1,11 @@
 # Guidebook Produksi Arsip Vision pada Ubuntu
 
+## Revisi sumber 20 Desember 2026
+Gunakan [laporan implementasi skema 4, pengujian dan rollback](RELIABILITY_2026.md)
+serta [backup dan recovery lengkap](BACKUP_RECOVERY.md) bersama panduan ini.
+Perubahan sumber ini belum dipasang pada server aktif. Target Ubuntu 32 GB dan
+server aktual Kali 16 GiB tetap dibedakan; tidak ada klaim kapasitas tanpa uji.
+
 **Dokumen operasional:** instalasi, aktivasi akun, penggunaan, pemeliharaan dan pemulihan.
 **Target:** Ubuntu Server 24.04 LTS, Python 3.12, RAM 32 GB, CPU saja, RapidOCR dan Gemma lokal sebagai satu-satunya alur pembacaan.
 **Tanggal penyusunan:** 10 Desember 2026.
@@ -215,7 +221,7 @@ with get_connection() as conn, conn.cursor() as cur:
     print('Jumlah record:', cur.fetchone()['n'])
 PY
 ```
-Schema harus memuat versi 3. Bandingkan jumlah data lama sebelum/sesudah dan periksa constraints. Aplikasi tidak menjalankan migrasi otomatis saat login. Record lama berstatus `LEGACY_UNRECONCILED` memerlukan pemeriksaan SOP; draft lokal bukan bukti pernah terkirim ke Google Form. Migrasi versi 3 menambah state batch serta constraint nomor sementara secara non-destruktif. Jika nomor sementara existing bentrok, periksa snapshot dan lakukan rekonsiliasi, jangan menghapus record. Sesi baru memakai `BOX_BATCH`; sesi `PER_RECORD` existing tetap dipertahankan untuk recovery. Konversi ke batch hanya dilakukan melalui tindakan yang diotorisasi bila memenuhi syarat tanpa prepared/inflight attempts; histori confirmed dan nomor lama tetap. Jangan mengubah submission_mode langsung melalui SQL untuk melewati guard.
+Schema sumber revisi 20 Desember harus memuat versi 4; lihat [upgrade dan rollback](RELIABILITY_2026.md). Bandingkan jumlah data lama sebelum/sesudah dan periksa constraints. Aplikasi tidak menjalankan migrasi otomatis saat login. Record lama berstatus `LEGACY_UNRECONCILED` memerlukan pemeriksaan SOP; draft lokal bukan bukti pernah terkirim ke Google Form. Migrasi versi 3 menambah state batch serta constraint nomor sementara secara non-destruktif. Jika nomor sementara existing bentrok, periksa snapshot dan lakukan rekonsiliasi, jangan menghapus record. Sesi baru memakai `BOX_BATCH`; sesi `PER_RECORD` existing tetap dipertahankan untuk recovery. Konversi ke batch hanya dilakukan melalui tindakan yang diotorisasi bila memenuhi syarat tanpa prepared/inflight attempts; histori confirmed dan nomor lama tetap. Jangan mengubah submission_mode langsung melalui SQL untuk melewati guard.
 
 ## 7. Ollama dan Gemma lokal
 
@@ -661,7 +667,7 @@ Health HTTP Streamlit tidak menguji MySQL, model atau worker. Periksa probe sche
 Daftar penerimaan:
 
 - [ ] Versi OS/Python/paket/Ollama/model/digest dan CPU aktual dicatat.
-- [ ] MySQL runtime memakai akun terbatas; schema versi 3 dan data existing konsisten.
+- [ ] MySQL runtime memakai akun terbatas; schema versi 4 dan data existing konsisten.
 - [ ] Snapshot pra-migrasi serta backup database+original dapat diakses operator pemulihan.
 - [ ] Administrator dapat login, mengganti password sementara, memakai TOTP bila diaktifkan.
 - [ ] Apply akun mempunyai receipt; mapping dan password awal hanya dibagikan kepada penerima yang benar.
@@ -687,7 +693,7 @@ Tandai hasil aktual, bukti tanpa data sensitif, penguji dan tanggal. Langkah yan
 1. Buka HTTPS internal dan login dengan akun pribadi. Ganti password sementara/TOTP bila diminta.
 2. Mulai atau lanjutkan sesi boks. Isi nomor boks, tahun default, estimasi opsional dan preset kondisi. Nama/mapping Petugas mengikuti akun.
 3. Upload hardfile; kelompokkan beberapa foto/halaman dari hardfile sama menjadi satu record, jumlah 1.
-4. Tekan **Proses dengan OCR + Gemma**. Penyesuaian halaman/gambar tersedia pada **Penyesuaian Gambar (Opsional)**. Request masuk antrean; jangan menekan berulang untuk mempercepat. Original tetap disimpan tanpa perubahan.
+4. Upload/kamera otomatis menyimpan draft dan intent pembacaan. Jika antrean penuh, jadwal tetap persisten dan dilanjutkan otomatis. **Proses Ulang** serta penyesuaian halaman/gambar tersedia bila diperlukan. Original tetap disimpan tanpa perubahan.
 5. Bandingkan hasil dengan original. Periksa nama perusahaan sebagai subjek, alamat usaha, tahun dan BAIK/RUSAK/SOBEK; koreksi dari bagian yang dapat dibaca.
 6. Centang pemeriksaan, lalu **Simpan Validasi dan Lanjut Hardfile**. Record tersimpan VERIFIED dan workspace siap berikutnya; tidak ada pengiriman Form atau nomor resmi yang maju.
 7. Ulangi sampai semua hardfile selesai. Tahun individual berbeda tidak mengubah default sesi; nama/alamat/preview sebelumnya tidak terbawa.
@@ -803,7 +809,7 @@ Rollback source dapat mengembalikan file/env versi lama **hanya jika kompatibel 
 
 | Gejala | Pemeriksaan dan tindakan |
 |---|---|
-| Database belum siap/access denied | Periksa target `.env`, TCP host/account grant, password private, MySQL aktif dan schema versi 3; jangan memakai akun root pada runtime |
+| Database belum siap/access denied | Periksa target `.env`, TCP host/account grant, password private, MySQL aktif dan schema versi 4; jangan memakai akun root pada runtime |
 | MySQL meminta RSA/cryptography | Periksa pemasangan `PyMySQL[rsa]` pada venv yang dipakai service; jangan mengganti ke plugin lama tanpa penilaian DBA |
 | UI 502 atau terus reconnect | Periksa service UI, port 8501 loopback, Nginx syntax, header WebSocket, certificate trust dan domain Host; CORS/XSRF tetap aktif |
 | Kamera tidak tersedia di ponsel | Periksa HTTPS yang dipercaya, izin kamera browser, DNS dan perangkat; upload file tetap dapat digunakan |

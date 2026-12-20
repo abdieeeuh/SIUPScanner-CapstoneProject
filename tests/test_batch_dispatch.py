@@ -36,7 +36,7 @@ def box_factory():
     from modules import db_manager as db
     assert db.MYSQL_DATABASE=='arsip_test' and db.MYSQL_PORT==13306
     users=[]
-    service=ArchiveService()
+    service=ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None)
     def make(count=3):
         with db.get_connection() as conn,conn.cursor() as cur:
             cur.execute("INSERT INTO users(username,full_name,password_hash,google_form_officer) VALUES(%s,'Petugas Batch','unused','Petugas Batch')",('batch_dispatch_'+uuid.uuid4().hex[:12],))

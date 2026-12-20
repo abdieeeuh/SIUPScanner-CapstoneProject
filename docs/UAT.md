@@ -1,5 +1,11 @@
 # User Acceptance Testing — batch per boks
 
+Tambahan revisi 20 Desember: uji upload otomatis tanpa klik OCR, kamera otomatis,
+antrean penuh kemudian pulih, dua tab menyimpan versi berbeda, koreksi saat AI
+masih berjalan, alasan duplikat, pembatalan finalisasi sebelum kirim, admin
+mengambil alih batch petugas nonaktif, dan restore intent tertunda. Semua tetap
+**BELUM DIJALANKAN oleh petugas**; hasil otomatis bukan keputusan UAT.
+
 Dokumen ini adalah rencana uji manual, bukan laporan kelulusan. Setiap baris tetap **BELUM DIJALANKAN pada lingkungan deployment** sampai penguji mencatat hasil aktual dan bukti. Hasil automated tests pada mesin development dilaporkan terpisah; kelulusan unit test tidak otomatis meluluskan UAT petugas/Ubuntu produksi.
 
 Gunakan database/storage test terpisah, akun sintetis Petugas A/B, model lokal dan dokumen sintetis atau berizin. Pengujian yang menekan Kirim wajib memakai form/lingkungan yang diotorisasi. Jangan mengirim arsip nyata atau respons uji ke form produksi tanpa izin.
@@ -11,7 +17,7 @@ Catat tanggal, penguji, release/checksum kode, Python/dependency, database/Ollam
 | ID | Langkah | Hasil yang harus diamati | Status |
 |---|---|---|---|
 | B01 | Login A; mulai boks 125, default 2015, estimasi 75 | Nama/mapping akun otomatis, jumlah 1, mode BOX_BATCH, tahap COLLECTING | Belum diuji |
-| B02 | Upload hardfile pertama; tekan Proses dengan OCR + Gemma | RapidOCR membaca gambar; Gemma hanya menerima teks OCR dan mengisi nama/alamat; original utuh dan tahun dari sesi | Belum diuji |
+| B02 | Upload hardfile pertama tanpa tombol pembacaan tambahan | Draft dan intent tersimpan; RapidOCR dan Gemma berjalan otomatis di worker, nama/alamat terisi, original utuh dan tahun dari sesi | Belum diuji |
 | B03 | Periksa dan simpan validasi hardfile pertama | Record VERIFIED tersimpan; tidak ada job/Google Form dibuka/dikirim; nomor resmi kosong; workspace siap hardfile berikutnya | Belum diuji |
 | B04 | Upload dan validasi hardfile kedua tanpa internet Google | Petugas dapat melanjutkan tanpa menunggu pengiriman hardfile pertama; nama/alamat/preview tidak terbawa | Belum diuji |
 | B05 | Pada urutan hardfile 25, koreksi tahun ke 2016 | Hardfile 25 tersimpan 2016; default tetap 2015; hardfile 26 kembali 2015 | Belum diuji |

@@ -6,6 +6,8 @@ one warm local model handles inference without freezing another officer's UI.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+from itertools import groupby
 import json
 import logging
 import os
@@ -21,59 +23,133 @@ from modules.processing_queue import ProcessingQueue, record_fingerprint
 LOG = logging.getLogger('arsip_vision.worker')
 
 
-def read_original_pages(record: dict) -> list:
+MAX_HARDFILE_PAGES = 100
+MAX_HARDFILE_BYTES = 100 * 1024 * 1024
+MAX_OCR_CHARS = 200_000
+
+
+class _OriginalPages:
+    """A page index contains paths, never decoded rasters or entire PDFs."""
+    def __init__(self, entries):
+        self.entries = tuple(entries)
+
+    def __len__(self):
+        return len(self.entries)
+
+    def __getitem__(self, index):
+        from modules.preprocessor import iter_document_pages
+        path, page_index = self.entries[index]
+        pages = iter_document_pages(path.read_bytes(), path.name, [page_index])
+        try:
+            return next(pages)
+        finally:
+            pages.close()
+
+
+    def selected(self, indices):
+        """Stream consecutive pages of each source through one decoder context."""
+        from modules.preprocessor import iter_document_pages
+        indexed = ((index, self.entries[index]) for index in indices)
+        for path, group in groupby(indexed, key=lambda item: item[1][0]):
+            members = list(group)
+            selected = [entry[1][1] for entry in members]
+            with closing(iter_document_pages(path.read_bytes(), path.name, selected)) as pages:
+                for (index, _), image in zip(members, pages):
+                    yield index, image
+
+
+def read_original_pages(record: dict):
+    """Validate originals then return lazy indexed pages, preserving list-like use."""
     from modules.storage_manager import STORAGE_ROOT, check_storage_consistency
-    from modules.preprocessor import load_document_pages
+    from modules.preprocessor import validate_document
     root = Path(STORAGE_ROOT).resolve()
     folder = Path(record.get('folder_arsip') or '').resolve()
-    if root not in folder.parents or not folder.is_dir() or check_storage_consistency(folder):
+    if root not in folder.parents or not folder.is_dir() or check_storage_consistency(
+        folder, draft_id=record.get('draft_id'), session_id=record.get('archive_session_id'),
+        document_hash=record.get('file_sha256')
+    ):
         raise ValueError('Original tidak tersedia atau integritas penyimpanan perlu diperiksa.')
     manifest = json.loads((folder / 'metadata.json').read_text(encoding='utf-8'))
-    pages = []
+    entries, total_bytes = [], 0
     for entry in manifest['documents']:
         path = (folder / entry['filename']).resolve()
         if folder not in path.parents:
             raise ValueError('Lokasi original tidak valid.')
-        pages.extend(load_document_pages(path.read_bytes(), path.name))
-    return pages
+        total_bytes += path.stat().st_size
+        if total_bytes > MAX_HARDFILE_BYTES:
+            raise ValueError('Total ukuran original hardfile melebihi batas 100 MB.')
+        info = validate_document(path.read_bytes(), path.name)
+        if len(entries) + info['page_count'] > MAX_HARDFILE_PAGES:
+            raise ValueError('Jumlah halaman hardfile melebihi batas 100 halaman.')
+        entries.extend((path, index) for index in range(info['page_count']))
+    return _OriginalPages(entries)
+
+
+def _transform_page(image, options):
+    from modules.preprocessor import crop_image_margins, deskew_image, rotate_image
+    current = image
+    if options.get('rotation'):
+        current = rotate_image(current, options['rotation'])
+    if options.get('deskew'):
+        current = deskew_image(current)[0]
+    crop = options.get('crop', 0)
+    if crop:
+        current = crop_image_margins(current, crop, crop, crop, crop)
+    return current
 
 
 def process_document(record: dict, job: dict) -> tuple[dict, dict, str]:
-    from modules.preprocessor import crop_image_margins, deskew_image, preprocess_image, rotate_image
+    from modules.preprocessor import prepare_ocr_image
     from modules.ocr_engine import run_ocr_with_metadata
     from modules.extractor import extract_document
+    started = time.perf_counter()
     pages = read_original_pages(record)
     options = json.loads(job['options_json'])
     indices = options.get('pages', list(range(len(pages))))
-    if any(index >= len(pages) for index in indices):
+    if not indices or len(set(indices)) != len(indices) or any(
+        type(index) is not int or not 0 <= index < len(pages) for index in indices
+    ):
         raise ValueError('Halaman terpilih tidak tersedia.')
-    images = []
-    for index in indices:
-        image = pages[index]
-        if options.get('rotation'):
-            image = rotate_image(image, options['rotation'])
-        if options.get('deskew'):
-            image = deskew_image(image)[0]
-        crop = options.get('crop', 0)
-        images.append(crop_image_margins(image, crop, crop, crop, crop) if crop else image)
-    texts, engines, warnings = [], [], []
-    started = time.perf_counter()
-    ocr_started = started
-    for index, image in enumerate(images):
-        try:
-            text, engine = run_ocr_with_metadata(preprocess_image(image, mode=job['preprocessing']))
-            if text.strip():
-                texts.append(f'--- Halaman {index + 1} ---\n{text}')
-            engines.append(engine)
-        except Exception:
-            warnings.append(f'OCR halaman {index + 1} belum berhasil. Anda tetap dapat mengisi data secara manual.')
-    ocr_seconds = time.perf_counter() - ocr_started
+    texts, engines, warnings, preprocessing = [], [], [], []
+    ocr_seconds, preprocessing_seconds, text_chars = 0.0, 0.0, 0
+    selected_pages = (pages.selected(indices) if isinstance(pages, _OriginalPages)
+                      else ((index, pages[index]) for index in indices))
+    with closing(selected_pages):
+        for ordinal, (index, image) in enumerate(selected_pages, 1):
+            transformed = _transform_page(image, options)
+            stage = time.perf_counter()
+            processed, preparation = prepare_ocr_image(transformed, job['preprocessing'])
+            preprocessing_seconds += time.perf_counter() - stage
+            preprocessing.append({**preparation, 'source_page': index + 1})
+            ocr_started = time.perf_counter()
+            try:
+                text, engine = run_ocr_with_metadata(processed)
+                if text.strip():
+                    text_chars += len(text)
+                    if text_chars > MAX_OCR_CHARS:
+                        raise ValueError('Teks hardfile melebihi batas aman; pecah pekerjaan atau isi manual.')
+                    texts.append(f'--- Halaman {ordinal} (original {index + 1}) ---\n{text}')
+                engines.append(engine)
+            except ValueError:
+                raise
+            except Exception:
+                warnings.append(f'OCR halaman {ordinal} belum berhasil. Anda tetap dapat mengisi data secara manual.')
+            finally:
+                ocr_seconds += time.perf_counter() - ocr_started
+                processed.close()
+                if transformed is not image:
+                    transformed.close()
+                if isinstance(pages, _OriginalPages):
+                    image.close()
     text = '\n\n'.join(texts)
+    inference_started = time.perf_counter()
     fields, metadata = extract_document(text, mode='ocr')
     metadata = {**metadata, 'warnings': [*warnings, *metadata.get('warnings', [])],
                 'ocr_engines': engines, 'preprocessing': job['preprocessing'],
-                'ocr_seconds': ocr_seconds, 'processing_seconds': time.perf_counter() - started,
-                'queue_job_id': job['id']}
+                'page_preprocessing': preprocessing, 'page_count': len(indices),
+                'preprocessing_seconds': preprocessing_seconds, 'ocr_seconds': ocr_seconds,
+                'inference_seconds': time.perf_counter() - inference_started,
+                'processing_seconds': time.perf_counter() - started, 'queue_job_id': job['id']}
     return fields, metadata, text
 
 

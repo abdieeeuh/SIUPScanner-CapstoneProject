@@ -98,8 +98,22 @@ class FormDispatch:
         with self.service._transaction() as cur:
             self.service._locked_record(cur, record_id, user_id, allow_admin=True)
             cur.execute("SELECT * FROM form_submission_jobs WHERE record_id=%s ORDER BY CASE WHEN status IN "
-                        "('QUEUED','RUNNING','UNCERTAIN','SUBMITTED') THEN 0 ELSE 1 END,created_at DESC,id DESC LIMIT 1", (record_id,))
+                        "('QUEUED','RUNNING','UNCERTAIN','SUBMITTED') THEN 0 ELSE 1 END,dispatch_sequence DESC LIMIT 1", (record_id,))
             return cur.fetchone()
+
+    @staticmethod
+    def _dispatch_actor(session, user, row=None):
+        """Frozen officer identity survives an explicit, auditable admin takeover."""
+        if session.get('assigned_user_id', user['id']) == user['id']:
+            return user
+        if user.get('role') != 'admin' or session.get('batch_dispatch_user_id') != user['id']:
+            raise WorkflowError('Administrator harus mengambil alih batch secara tercatat sebelum mengirim.')
+        if row is None:
+            return user
+        mapping = row.get('officer_form_mapping_snapshot')
+        if not mapping:
+            raise WorkflowError('Identitas historis Petugas belum lengkap. Jangan mengubah atau mengirim ulang data.')
+        return {**user, 'google_form_officer': mapping}
 
     def _new_job(self, cur, row, user, transport):
         _, fingerprint = canonical_payload(row)
@@ -148,7 +162,8 @@ class FormDispatch:
             raise WorkflowError('Pengiriman batch belum tersedia. Data boks tetap tersimpan; periksa browser atau koneksi.')
         with self.service._transaction() as cur:
             user = self.service._user(cur, user_id)
-            session = self.service._session(cur, session_id, user)
+            session = self.service._session(cur, session_id, user, admin_read=True)
+            self._dispatch_actor(session, user)
             if session.get('restore_review_required'):
                 raise WorkflowError('Periksa status pengiriman sesudah pemulihan sebelum memulai batch.')
             if not _box_batch(session) or session.get('workflow_stage') == 'COLLECTING':
@@ -166,7 +181,7 @@ class FormDispatch:
                     jobs.append(existing)
                     uncertain = uncertain or existing['status'] == 'UNCERTAIN'
                     continue
-                cur.execute("SELECT * FROM form_submission_jobs WHERE record_id=%s ORDER BY created_at DESC,id DESC LIMIT 1", (row['id'],))
+                cur.execute("SELECT * FROM form_submission_jobs WHERE record_id=%s ORDER BY dispatch_sequence DESC LIMIT 1", (row['id'],))
                 prior = cur.fetchone()
                 if prior:
                     if prior['status'] != 'NOT_SENT':
@@ -179,7 +194,7 @@ class FormDispatch:
                     raise WorkflowError('Ada record batch dengan status belum terselesaikan. Periksa rekonsiliasi terlebih dahulu.')
                 if not row.get('provisional_file_number') or row['verification_status'] != 'TERVERIFIKASI':
                     raise WorkflowError('Nomor sementara atau data final batch belum valid.')
-                row = self.service._check_submission(cur, row, user)
+                row = self.service._check_submission(cur, row, self._dispatch_actor(session, user, row))
                 jobs.append(self._new_job(cur, row, user, transport))
                 created = True
             if created:
@@ -189,11 +204,27 @@ class FormDispatch:
             return jobs
 
     def recover_expired(self):
+        self._recover_failure()
         with self.service._transaction() as cur:
             cur.execute("SELECT id FROM form_submission_jobs WHERE status='RUNNING' AND lease_expires_at<NOW()")
             rows = list(cur.fetchall())
         for item in rows:
             self._record_result(item['id'], SimpleNamespace(status='UNCERTAIN', idempotency_key=item['id'], payload_hash='', remote_response_id=None))
+
+    def _recover_failure(self):
+        """Replay local bookkeeping after a crash, never the remote request."""
+        with self.service._transaction() as cur:
+            cur.execute(
+                "SELECT j.id,j.status FROM form_submission_jobs j JOIN arsip_siup r ON r.id=j.record_id "
+                "WHERE j.status IN ('UNCERTAIN','NOT_SENT') AND r.google_form_status IN ('AUTO_SUBMITTING','AUTO_QUEUED') "
+                "AND NOT EXISTS(SELECT 1 FROM form_submission_jobs newer WHERE newer.record_id=j.record_id "
+                "AND newer.dispatch_sequence>j.dispatch_sequence) "
+                "ORDER BY j.finished_at,j.id LIMIT 20"
+            )
+            pending = list(cur.fetchall())
+        for job in pending:
+            self._apply_failure(job['id'], job['status'])
+        return bool(pending)
 
     def claim(self):
         with self.service._transaction() as cur:
@@ -217,12 +248,12 @@ class FormDispatch:
 
     def _claim_candidate(self, cur, candidate):
         try:
-            user, session, row = self.service._locked_record(cur, candidate['record_id'], candidate['user_id'])
+            user, session, row = self.service._locked_record(cur, candidate['record_id'], candidate['user_id'], allow_admin=True)
             job = self._job(cur, candidate['id'])
             if job['status'] != 'QUEUED':
                 return None
             _can_send(session)
-            row = self.service._check_submission(cur, row, user)
+            row = self.service._check_submission(cur, row, self._dispatch_actor(session, user, row))
             if canonical_payload(row)[1] != job['payload_hash'] or row['google_form_status'] != 'AUTO_QUEUED':
                 raise WorkflowError('Data pengiriman berubah.')
         except WorkflowError:
@@ -270,6 +301,10 @@ class FormDispatch:
             job = self._job(cur, job_id)
             if job['status'] != status or row['google_form_status'] == 'SUBMISSION_CONFIRMED':
                 return
+            cur.execute('SELECT id FROM form_submission_jobs WHERE record_id=%s ORDER BY dispatch_sequence DESC LIMIT 1', (row['id'],))
+            latest = cur.fetchone()
+            if not latest or latest['id'] != job_id:
+                return  # A historical failure cannot overwrite an explicitly retried attempt.
             self.service._update(cur, row['id'], {'google_form_status': 'SUBMISSION_FAILED' if status == 'NOT_SENT' else 'AUTO_UNCERTAIN',
                                                'failure_reason': 'Pengiriman belum pasti. Periksa status; sistem tidak mengirim ulang secara otomatis.'})
             if _box_batch(session):
@@ -308,7 +343,7 @@ class FormDispatch:
             raise WorkflowError('Pilih hasil pemeriksaan dan isi alasan rekonsiliasi yang jelas.')
         with self.service._transaction() as cur:
             actor, session, row = self.service._locked_record(cur, record_id, user_id, allow_admin=True)
-            cur.execute("SELECT * FROM form_submission_jobs WHERE record_id=%s AND status IN ('UNCERTAIN','SUBMITTED','NOT_SENT') ORDER BY CASE WHEN status IN ('UNCERTAIN','SUBMITTED') THEN 0 ELSE 1 END,created_at DESC,id DESC LIMIT 1 FOR UPDATE", (record_id,))
+            cur.execute("SELECT * FROM form_submission_jobs WHERE record_id=%s AND status IN ('UNCERTAIN','SUBMITTED','NOT_SENT') ORDER BY CASE WHEN status IN ('UNCERTAIN','SUBMITTED') THEN 0 ELSE 1 END,dispatch_sequence DESC LIMIT 1 FOR UPDATE", (record_id,))
             job = cur.fetchone()
             if not job or row['google_form_status'] not in ('AUTO_UNCERTAIN', 'AUTO_SUBMITTING', 'SUBMISSION_FAILED'):
                 raise WorkflowError('Antrean belum dapat direkonsiliasi. Tunggu worker selesai dan periksa statusnya.')

@@ -19,7 +19,7 @@ def main():
     from modules.db_manager import get_connection
     try:
         with get_connection() as conn,conn.cursor() as cur:
-            cur.execute('SELECT version FROM schema_migrations WHERE version=3')
+            cur.execute('SELECT version FROM schema_migrations WHERE version=4')
             if not cur.fetchone():raise RuntimeError
     except Exception:
         raise SystemExit('Database belum siap. Isi kredensial MySQL privat dan jalankan python -m migrations.migrate terlebih dahulu.')

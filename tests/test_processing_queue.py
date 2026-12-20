@@ -7,6 +7,12 @@ def test_fingerprint_detects_manual_edit_but_not_unrelated_folder_recovery():
     row={'id':1,'uraian_informasi':'PT A','alamat':'Jl. A','tahun':'2015','google_form_status':'DRAFT','folder_arsip':'old'}
     assert record_fingerprint(row)!=record_fingerprint({**row,'alamat':'Jl. Koreksi'})
     assert record_fingerprint(row)==record_fingerprint({**row,'folder_arsip':'new'})
+    import hashlib, json
+    old_keys = ('id', 'user_id', 'file_sha256', 'uraian_informasi', 'alamat', 'tahun',
+                'tingkat_perkembangan', 'google_form_status', 'verification_status',
+                'verified_by', 'verified_at', 'updated_at')
+    legacy = hashlib.sha256(json.dumps({key:row.get(key) for key in old_keys}, sort_keys=True, default=str).encode()).hexdigest()
+    assert record_fingerprint({**row,'row_version':0}) == legacy
 
 @pytest.mark.parametrize('kwargs',[{'max_pending':0},{'max_per_user':0},{'max_running':0},{'lease_seconds':10}])
 def test_rejects_invalid_capacity(kwargs):

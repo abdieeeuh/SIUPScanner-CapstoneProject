@@ -26,7 +26,7 @@ def test_recap_validation_detects_missing_corrupt_or_wrong_workbook(tmp_path, ki
     elif kind in ("wrong_headers", "valid"):
         book = Workbook()
         book.active.append(COLUMNS if kind == "valid" else ["Wrong workbook"])
-        book.active.append(["Synthetic field"] * len(COLUMNS))
+        book.active.append(["Petugas Sintetis", "PT Uji", "Jl. Uji 1", "2015", "BAIK", 1, "00125", 1, "folder"])
         book.save(path)
         book.close()
     assert BoxBatchMixin._good_recap(path) is (kind == "valid")
@@ -74,6 +74,9 @@ def numbered_box(tmp_path, monkeypatch):
                 session["id"], draft, [("scan.png", buffer.getvalue())], root=root
             )
             row = service.create_draft(session["id"], user_id, draft, saved["folder"], saved["document_hash"])
+            if service.duplicate_hints(row['id'], user_id)['exact_files']:
+                service.review_duplicate(row['id'], user_id, 'Fixture original identik untuk uji fencing output',
+                                          expected_version=row['row_version'])
             records.append(
                 service.verify_record(row["id"], user_id, f"PT BARU {index}", "Jl. Uji", "2015", "BAIK")
             )

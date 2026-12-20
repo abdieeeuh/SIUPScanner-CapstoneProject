@@ -19,7 +19,9 @@ def stored_page_references(record: dict) -> list[dict]:
     from modules.storage_manager import STORAGE_ROOT, check_storage_consistency
     root=Path(STORAGE_ROOT).resolve()
     folder=Path(record.get('folder_arsip') or '').resolve()
-    if root not in folder.parents or not folder.is_dir() or check_storage_consistency(folder):
+    if root not in folder.parents or not folder.is_dir() or check_storage_consistency(
+            folder, draft_id=record.get('draft_id'), session_id=record.get('archive_session_id'),
+            document_hash=record.get('file_sha256')):
         raise ValueError('Dokumen asli tidak tersedia atau integritasnya perlu diperiksa administrator.')
     manifest=json.loads((folder/'metadata.json').read_text(encoding='utf-8'))
     refs=[]
@@ -67,13 +69,13 @@ def _add_groups(service, user: dict, session: dict, documents: list[tuple[str, b
         identifier = pending["ids"].setdefault(group, str(uuid4()))
         saved = save_draft_documents(session["id"], identifier, docs)
         record = service.create_draft(session["id"], user["id"], identifier,
-                                      folder=saved["folder"], document_hash=saved["document_hash"])
+                                      folder=saved["folder"], document_hash=saved["document_hash"], auto_process=True)
         added.append(record)
     st.session_state["selected_record"] = added[0]["id"]
     st.session_state[f"reset_physical:{session['id']}"] = True
     st.session_state.pop("pending_upload", None)
     st.session_state["upload_generation"] = st.session_state.get("upload_generation", 0) + 1
-    flash(f"{len(added)} hardfile disimpan ke antrean lokal. Setiap hardfile tetap berjumlah 1.")
+    flash(f"{len(added)} hardfile tersimpan. Pembacaan otomatis dijadwalkan; setiap hardfile tetap berjumlah 1.")
 
 
 def render_upload(service, user: dict, session: dict) -> None:
@@ -82,11 +84,12 @@ def render_upload(service, user: dict, session: dict) -> None:
         generation = st.session_state.get("upload_generation", 0)
         tab_upload, tab_camera = st.tabs(["Unggah Foto / Scan / PDF", "Kamera"])
         with tab_upload:
+            batch_grouping = st.toggle("Unggah beberapa hardfile sekaligus", key=f"batch_grouping:{session['id']}:{generation}")
             uploads = st.file_uploader("Pilih Dokumen", type=["jpg", "jpeg", "png", "pdf"],
                                        accept_multiple_files=True, key=f"upload:{session['id']}:{generation}")
             documents = [(item.name, item.getvalue()) for item in (uploads or [])]
             groups = [1] * len(documents)
-            if len(documents) > 1:
+            if len(documents) > 1 and batch_grouping:
                 mode = st.radio("Pengelompokan Hardfile", ["Semua halaman milik satu hardfile", "Beberapa hardfile"],
                                 key=f"group_mode:{generation}")
                 if mode == "Beberapa hardfile":
@@ -94,14 +97,16 @@ def render_upload(service, user: dict, session: dict) -> None:
                     groups = [int(st.number_input(f"Grup untuk {name}", min_value=1, value=index + 1,
                                                   step=1, key=f"group:{generation}:{index}"))
                               for index, (name, _) in enumerate(documents)]
-            if st.button("Simpan Unggahan ke Antrean", disabled=not documents, type="primary"):
+            submit_groups = (st.button("Simpan Pengelompokan dan Baca Otomatis", disabled=not documents, type="primary")
+                             if batch_grouping else bool(documents))
+            if submit_groups:
                 try:
                     _add_groups(service, user, session, documents, groups)
                 except Exception as exc:
                     show_error(exc)
         with tab_camera:
             snapshot = st.camera_input("Foto hardfile", key=f"camera:{session['id']}:{generation}")
-            if snapshot and st.button("Simpan Foto sebagai Hardfile"):
+            if snapshot:
                 try:
                     _add_groups(service, user, session, [("camera.jpg", snapshot.getvalue())], [1])
                 except Exception as exc:
@@ -116,9 +121,12 @@ def _autosave(service, user: dict, record_id: int) -> None:
         return
     prefix = f"record:{record_id}:"
     try:
-        service.save_corrections(record_id, user["id"],
+        saved = service.save_corrections(record_id, user["id"],
                                  st.session_state[prefix + "company"], st.session_state[prefix + "address"],
-                                 st.session_state[prefix + "year"], st.session_state[prefix + "condition"])
+                                 st.session_state[prefix + "year"], st.session_state[prefix + "condition"],
+                                 expected_version=st.session_state.get(prefix + "version", 0))
+        if isinstance(saved, dict):
+            st.session_state[prefix + "version"] = saved['row_version']
         st.session_state[prefix + "save_error"] = ""
         st.session_state[prefix + "verified"] = False
     except ValueError as exc:
@@ -131,7 +139,8 @@ def _verify_batch_record(service, user: dict, session: dict, record: dict, state
     """Save one human verification and prepare the next upload, without network work."""
     prefix = f"record:{record['id']}:"
     service.verify_record(record['id'], user['id'], state[prefix + 'company'], state[prefix + 'address'],
-                          state[prefix + 'year'], state[prefix + 'condition'])
+                          state[prefix + 'year'], state[prefix + 'condition'],
+                          expected_version=state.get(prefix + 'version', record.get('row_version', 0)))
     advance_document(state, service.records(session['id'], user['id']), skip_verified=True)
     state[f"return_to_validation:{session['id']}"] = True
 
@@ -158,6 +167,9 @@ def _poll_processing(record_id: int, user_id: int) -> None:
         job = queue.latest(record_id, user_id)
         if not job:
             return
+        if job['status'] == 'DEFERRED':
+            st.info("Draft tersimpan aman. Pembacaan otomatis menunggu kapasitas antrean; Anda dapat melanjutkan hardfile lain.")
+            return
         if job['status'] == 'QUEUED':
             st.info(f"Menunggu giliran pembacaan · {int(job.get('waiting_seconds') or 0)} detik. Antrean menunggu: {job.get('global_pending', 0)} pekerjaan.")
         elif job['status'] == 'RUNNING':
@@ -174,7 +186,8 @@ def _poll_processing(record_id: int, user_id: int) -> None:
                 st.session_state[seen_key] = job['id']
                 st.session_state.pop(f"processing_watch:{record_id}", None)
                 if job['status'] == 'SUCCEEDED':
-                    clear_record_widgets(st.session_state, record_id)
+                    if not st.session_state.get(f'record:{record_id}:save_error'):
+                        clear_record_widgets(st.session_state, record_id)
                     st.session_state['flash_message'] = "Pembacaan selesai. Periksa hasil dengan dokumen asli sebelum verifikasi."
                 elif job['status'] == 'STALE':
                     st.session_state['flash_message'] = "Data telah diubah selama AI membaca. Koreksi Anda dipertahankan; hasil AI tidak menimpanya."
@@ -222,9 +235,9 @@ def render_document(service, user: dict, record: dict) -> None:
         st.caption("Penyesuaian hanya digunakan untuk pembacaan. Dokumen asli tetap utuh.")
     queue = ProcessingQueue()
     latest = queue.latest(record['id'], user['id'])
-    active = latest is not None and latest['status'] in {'QUEUED', 'RUNNING'}
+    active = latest is not None and latest['status'] in {'DEFERRED', 'QUEUED', 'RUNNING'}
     st.caption("Pembacaan menggunakan RapidOCR + Gemma lokal.")
-    if st.button("Proses Ulang" if record.get("extraction_method") else "Proses dengan OCR + Gemma",
+    if st.button("Proses Ulang",
                  disabled=not selected or active,
                  type="secondary" if record.get("extraction_method") or record["google_form_status"] == "VERIFIED" else "primary", key=prefix + "process"):
         try:
@@ -257,6 +270,9 @@ def render_verification(service, user: dict, session: dict, record: dict) -> Non
     st.caption("Perubahan disimpan saat field selesai diedit. Periksa pesan penyimpanan sebelum melanjutkan.")
     if st.session_state.get(prefix + "save_error"):
         st.error(st.session_state[prefix + "save_error"])
+        if st.button("Muat Versi Terbaru dari Database", key=prefix + "reload"):
+            clear_record_widgets(st.session_state, record['id'])
+            st.rerun()
     number = record.get("nomor_berkas") or record.get("provisional_file_number")
     st.write(f"**Petugas:** {record.get('petugas') or user['full_name']}")
     st.write(f"**Boks:** {session['box_number']} · **Jumlah:** 1")
@@ -311,7 +327,8 @@ def render_verification(service, user: dict, session: dict, record: dict) -> Non
             try:
                 service.verify_record(record["id"], user["id"], st.session_state[prefix + "company"],
                                       st.session_state[prefix + "address"], st.session_state[prefix + "year"],
-                                      st.session_state[prefix + "condition"])
+                                      st.session_state[prefix + "condition"],
+                                      expected_version=st.session_state.get(prefix + 'version', record.get('row_version', 0)))
                 if automatic:
                     from modules.form_dispatch import FormDispatch
                     FormDispatch(service).enqueue(record["id"], user["id"])
@@ -557,6 +574,11 @@ def render_box_batch(service, user: dict, session_id: int) -> None:
             if st.button("Kirim Boks ke Google Form", disabled=not transport, type="primary", key=f"send_box:{session_id}"):
                 FormDispatch(service).enqueue_box(session_id, user['id'])
                 flash("Batch boks masuk antrean pengiriman. Tidak perlu membuka form untuk setiap hardfile.")
+            with st.expander("Batalkan Finalisasi untuk Menambah atau Memperbaiki Hardfile"):
+                reason = st.text_input("Alasan Pembatalan Finalisasi", max_chars=500, key=f"unfreeze_reason:{session_id}")
+                if st.button("Buka Kembali Pendataan Boks", disabled=len(reason.strip()) < 8, key=f"unfreeze:{session_id}"):
+                    service.unfinalize_box(session_id, user['id'], reason)
+                    flash("Finalisasi dibatalkan. Tambahkan atau perbaiki hardfile, lalu validasi dan finalisasi kembali.")
         elif stage in {'SUBMITTING', 'RECONCILIATION'}:
             st.info("Pengiriman boks berlangsung di latar belakang. Nomor berkas resmi dan rekap difinalisasi setelah semua pengiriman terkonfirmasi.")
             _batch_reconciliation(service, user, session, records)
@@ -658,6 +680,17 @@ def render_scanner(service, user: dict) -> None:
     hints = service.duplicate_hints(record['id'], user['id'])
     if hints['exact_files']:
         st.warning("Isi file sama dengan arsip lain yang tersimpan, termasuk boks lain. Periksa kemungkinan duplikat sebelum mengirim.")
+        if record['google_form_status'] not in LOCKED | {CONFIRMED}:
+            with st.expander("Catat Pemeriksaan Duplikat"):
+                reason = st.text_input("Alasan hardfile ini tetap perlu didata", max_chars=1000, key=f"duplicate_reason:{record['id']}")
+                if st.button("Simpan Alasan Pengecualian Duplikat", disabled=len(reason.strip()) < 8, key=f"duplicate_review:{record['id']}"):
+                    try:
+                        saved = service.review_duplicate(record['id'], user['id'], reason,
+                            expected_version=record.get('row_version', 0))
+                        st.session_state[f"record:{record['id']}:version"] = saved['row_version']
+                        flash("Pemeriksaan duplikat tercatat. Periksa data sebelum validasi.")
+                    except Exception as exc:
+                        show_error(exc)
     elif hints['similar_metadata']:
         st.warning("Nama, alamat, dan tahun sama dengan arsip lain. Perusahaan yang sama dapat mempunyai beberapa dokumen; periksa hardfile sebelum melanjutkan.")
     left, right = st.columns([1.05, 1], gap="large")

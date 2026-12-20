@@ -1,4 +1,4 @@
-"""Cached RapidOCR production reader and explicit PaddleOCR research backend."""
+"""Cached RapidOCR production reader; private Paddle helpers are research only."""
 
 from __future__ import annotations
 
@@ -27,12 +27,6 @@ def peek_available_ocr_engine() -> str:
     selected = os.getenv("OCR_ENGINE", "rapidocr").lower()
     if selected == "rapidocr":
         return "RapidOCR" if importlib.util.find_spec("rapidocr") is not None else "Tidak Tersedia"
-    if selected == "paddle":
-        installed = (
-            importlib.util.find_spec("paddleocr") is not None
-            and importlib.util.find_spec("paddle") is not None
-        )
-        return "PaddleOCR" if installed else "Tidak Tersedia"
     return "Tidak Tersedia"
 
 
@@ -128,9 +122,7 @@ def get_ocr_engine() -> dict:
         selected = os.getenv("OCR_ENGINE", "rapidocr").lower()
         if selected == "rapidocr":
             return _load_rapidocr()
-        if selected == "paddle":
-            return _load_paddle()
-        raise ValueError("OCR engine tidak dikenal.")
+        raise ValueError("Produksi hanya menggunakan RapidOCR; backend penelitian tidak dapat diaktifkan melalui konfigurasi aplikasi.")
     except Exception as exc:
         raise RuntimeError(
             "Pembaca dokumen lokal belum tersedia. Pasang model OCR lokal atau gunakan input manual."
@@ -138,7 +130,7 @@ def get_ocr_engine() -> dict:
 
 
 def run_ocr_with_metadata(pil_img: Image.Image) -> tuple[str, str]:
-    """Return actual engine/text; empty text lets hybrid extraction try vision."""
+    """Return actual engine/text; empty text requires manual review or reprocessing."""
     try:
         with _OCR_LOCK:
             info = get_ocr_engine()
@@ -150,7 +142,7 @@ def run_ocr_with_metadata(pil_img: Image.Image) -> tuple[str, str]:
             raise ValueError("OCR engine tidak dikenal.")
     except Exception as exc:
         raise RuntimeError(
-            "Teks belum dapat dibaca. Coba gambar lain, pembacaan langsung AI, atau isi manual."
+            "Teks belum dapat dibaca. Coba gambar lain, proses ulang, atau isi manual."
         ) from exc
 
 

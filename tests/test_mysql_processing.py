@@ -26,7 +26,7 @@ def fixture():
             cur.execute("INSERT INTO users(username,full_name,password_hash,google_form_officer) VALUES(%s,%s,'unused','Test Officer')", (prefix+str(i),'Test '+str(i)))
             users.append(cur.lastrowid)
         conn.commit()
-    service=ArchiveService()
+    service=ArchiveService(session_validator=lambda user, box: None, document_validator=lambda row: None)
     records=[]
     for i,user in enumerate(users):
         session=service.start_session(user,prefix+str(i),'2015')
@@ -167,3 +167,51 @@ def test_queue_load_cli_uses_real_db_and_labels_simulation():
     assert result['engine']=='simulated' and result['google_form_submissions']==0
     assert result['enqueue']['p95_seconds']>=0
     assert result['end_to_end']['p95_seconds']>=result['queue_wait']['p95_seconds']
+
+
+def test_full_queue_keeps_durable_intent_and_schedules_after_capacity_returns(fixture):
+    users, records, _ = fixture
+    queue = ProcessingQueue(max_pending=1, max_per_user=1)
+    queue.enqueue(records[0][0]['id'], users[0])
+    for _ in range(3):
+        queue.request(records[1][0]['id'], users[1])
+    assert queue.latest(records[1][0]['id'], users[1])['status'] == 'DEFERRED'
+    first = queue.claim('first')
+    queue.finish(first['id'], first['lease_token'], {'nama_perusahaan':'PT A','alamat':'Jl. A'}, {})
+    second = queue.claim('second')
+    assert second['record_id'] == records[1][0]['id']
+    with db.get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT COUNT(*) AS n FROM processing_jobs WHERE record_id=%s', (second['record_id'],))
+        assert cur.fetchone()['n'] == 1
+    queue.finish(second['id'], second['lease_token'], {}, {'method':'manual'})
+    stored = queue.service.records(records[1][0]['archive_session_id'], users[1])[0]
+    assert stored['verification_status'] == 'PERLU_INPUT_MANUAL'
+    assert json.loads(stored['extraction_metadata'])['extraction_quality'] == 'EMPTY'
+
+
+def test_upload_intent_and_draft_commit_together_and_uuid_retry_is_idempotent(fixture):
+    users, records, service = fixture
+    session_id = records[0][0]['archive_session_id']
+    identifier = str(uuid.uuid4())
+    row = service.create_draft(session_id, users[0], identifier, auto_process=True)
+    assert service.create_draft(session_id, users[0], identifier, auto_process=True)['id'] == row['id']
+    with db.get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT status,COUNT(*) AS n FROM processing_requests WHERE record_id=%s GROUP BY status', (row['id'],))
+        assert cur.fetchone() == {'status':'WAITING','n':1}
+    assert service.session(session_id, users[0])['next_file_number'] == 1
+
+
+def test_deferred_ai_intent_cannot_override_later_human_edit(fixture):
+    users, records, service = fixture
+    queue = ProcessingQueue(max_pending=1, max_per_user=1)
+    queue.enqueue(records[0][0]['id'], users[0])
+    queue.request(records[1][0]['id'], users[1])
+    row = records[1][0]
+    service.save_corrections(row['id'], users[1], 'PT MANUSIA', 'Jl. Koreksi', '2015','BAIK',
+                             expected_version=row['row_version'])
+    first = queue.claim('first'); queue.fail(first['id'], first['lease_token'])
+    assert queue.claim('second') is None
+    with db.get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT status FROM processing_requests WHERE record_id=%s', (row['id'],))
+        assert cur.fetchone()['status'] == 'CANCELLED'
+    assert service.records(row['archive_session_id'], users[1])[0]['uraian_informasi'] == 'PT MANUSIA'

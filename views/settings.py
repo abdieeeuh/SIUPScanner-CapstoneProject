@@ -131,6 +131,22 @@ def render_session_admin(service, user: dict) -> None:
         except Exception as exc:
             show_error(exc)
 
+    frozen = [row for row in sessions if row.get('submission_mode') == 'BOX_BATCH'
+              and row.get('workflow_stage') not in ('COLLECTING', 'CLOSED')]
+    if frozen:
+        with st.expander("Pemulihan Batch oleh Administrator"):
+            selected = st.selectbox("Batch Boks yang Dipulihkan", [row['id'] for row in frozen], key='takeover_batch')
+            reason = st.text_input("Alasan Pengambilalihan Batch", max_chars=500)
+            if st.button("Catat Pengambilalihan Batch", disabled=len(reason.strip()) < 8):
+                try:
+                    service.takeover_batch(selected, user['id'], reason)
+                    flash("Pengambilalihan batch tercatat; identitas petugas historis dipertahankan.")
+                except Exception as exc:
+                    show_error(exc)
+            if next(row for row in frozen if row['id'] == selected).get('batch_dispatch_user_id') == user['id']:
+                from views.scanner import render_box_batch
+                render_box_batch(service, user, selected)
+
 
 def render_settings(service, user: dict) -> None:
     st.title("Pengaturan")

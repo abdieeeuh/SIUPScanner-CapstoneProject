@@ -170,19 +170,7 @@ def rebuild_excel_from_records(records: list[dict], filepath: str | Path, *, inc
         if not include_pending and (status not in ("SUBMISSION_CONFIRMED", "LEGACY")
                                     or (status == "SUBMISSION_CONFIRMED" and not r.get("nomor_berkas"))):
             continue
-        rows_out.append(
-            {
-                "PETUGAS": r.get("petugas", ""),
-                "JENIS ARSIP / URAIAN INFORMASI": r.get("uraian_informasi", ""),
-                "ALAMAT": r.get("alamat", ""),
-                "TAHUN": r.get("tahun", "-") or "-",
-                "TINGKAT PERKEMBANGAN": r.get("tingkat_perkembangan", "BAIK"),
-                "JUMLAH": int(r.get("jumlah", 1)),
-                "NOMOR BOKS": r.get("nomor_boks", ""),
-                "NOMOR BERKAS": r.get("nomor_berkas") or "",
-                "FOLDER_ARSIP": r.get("folder_arsip", ""),
-            }
-        )
+        rows_out.append(dict(zip(COLUMNS, _record_values(r))))
         if include_pending:
             rows_out[-1]["STATUS GOOGLE FORM"] = status
     output_columns = COLUMNS + (["STATUS GOOGLE FORM"] if include_pending else [])
@@ -310,3 +298,63 @@ def _style_worksheet(ws) -> None:
 
     # Freeze the header row
     ws.freeze_panes = "A2"
+
+
+def _record_values(record: dict) -> list:
+    """Canonical export representation, shared with independent workbook checks."""
+    return [record.get("petugas", ""), record.get("uraian_informasi", ""),
+            record.get("alamat", ""), record.get("tahun", "-") or "-",
+            record.get("tingkat_perkembangan", "BAIK"), int(record.get("jumlah", 1)),
+            record.get("nomor_boks", ""), record.get("nomor_berkas") or "",
+            record.get("folder_arsip", "")]
+
+
+def validate_recap(path_or_bytes, records: list[dict] | None = None, *, box_number=None) -> bool:
+    """Validate actual recap data, optionally against authoritative MySQL rows.
+
+    Header-only files, pending records and duplicated official identities fail.
+    Accept bytes for restore validation before writing files to the filesystem.
+    """
+    source = io.BytesIO(path_or_bytes) if isinstance(path_or_bytes, bytes) else path_or_bytes
+    workbook = None
+    try:
+        workbook = load_workbook(source, read_only=True, data_only=False)
+        sheet = workbook.active
+        rows = sheet.iter_rows(values_only=True)
+        if list(next(rows)) != COLUMNS:
+            return False
+        values = list(rows)
+        if not values or not _valid_recap_rows(values, box_number):
+            return False
+        if records is None:
+            return True
+        if not records or any(r.get("google_form_status") != "SUBMISSION_CONFIRMED"
+                              or not r.get("nomor_berkas") for r in records):
+            return False
+        expected = [tuple(safe_spreadsheet_value(v) if v != "" else None
+                          for v in _record_values(record)) for record in records]
+        return sorted(values, key=lambda row: row[7]) == sorted(expected, key=lambda row: row[7])
+    except Exception:
+        # openpyxl exposes multiple archive/XML corruption exception types.
+        # Validation intentionally fails closed; callers provide the recovery state.
+        return False
+    finally:
+        if workbook is not None:
+            workbook.close()
+
+
+def _valid_recap_rows(rows, box_number) -> bool:
+    identities = set()
+    for row in rows:
+        if len(row) != len(COLUMNS):
+            return False
+        box, number = row[6:8]
+        if (not isinstance(box, str) or not box or type(number) is not int or number < 1
+                or row[5] != 1 or (box_number is not None and box != str(box_number))
+                or (box, number) in identities):
+            return False
+        if any(isinstance(value, str) and value.lstrip(" \t\r\n\ufeff").startswith(("=", "+", "-", "@"))
+               for value in row if value != "-"):
+            return False
+        identities.add((box, number))
+    return len({identity[0] for identity in identities}) == 1

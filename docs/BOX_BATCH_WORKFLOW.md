@@ -9,7 +9,9 @@ flowchart TD
     A([Mulai]) --> B[Login Petugas]
     B --> C[Mulai atau Lanjutkan Sesi Boks]
     C --> D[Upload Satu Hardfile]
-    D --> E[Preprocessing Gambar]
+    D --> D1[Simpan Original + Draft + Permintaan Pembacaan ke MySQL]
+    D1 --> D2[Antrean Persisten; Tunggu Kapasitas Otomatis]
+    D2 --> E[Preprocessing Gambar Otomatis]
     E --> F[RapidOCR Membaca Teks]
     F --> G[Gemma Lokal Mengekstrak Nama dan Alamat dari Teks OCR]
     G --> H[Validasi dan Koreksi Petugas]
@@ -23,6 +25,7 @@ flowchart TD
     M --> L
     L -->|Sudah| N[Finalisasi Data Boks dan Bekukan Urutan]
     N --> O[Mulai Pengiriman Batch Google Form]
+    N -->|Belum pernah mulai dikirim: batalkan finalisasi| D
     O --> P{Seluruh submission terkonfirmasi?}
     P -->|Belum| Q[Rekonsiliasi Submission]
     Q --> R[Proses Hanya Record yang Dipastikan Belum Terkirim]

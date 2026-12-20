@@ -2,7 +2,7 @@
 
 Pembacaan selalu memakai RapidOCR → teks OCR → Gemma lokal; antrean AI dan antrean pengiriman batch tetap terpisah. Angka RapidOCR/PaddleOCR di bawah adalah pengukuran historis, bukan benchmark 30 pengguna dengan dokumen berbeda setelah perubahan ini. [Alur batch boks](BOX_BATCH_WORKFLOW.md) menjelaskan validasi tanpa menunggu Google Form.
 
-UI petugas dan worker AI berjalan terpisah. Menekan **Proses dengan OCR + Gemma** hanya memvalidasi ownership lalu memasukkan satu pekerjaan ke MySQL. Browser dapat melanjutkan verifikasi dokumen lain. Worker memuat original dari manifest lokal, melakukan preprocessing, RapidOCR lalu inferensi Gemma dari teks OCR, lalu menerapkan hasil dalam transaksi pendek. Nomor berkas dan pengiriman Google Form tidak berubah karena enqueue maupun penyelesaian pekerjaan AI.
+UI petugas dan worker AI berjalan terpisah. Upload menyimpan draft dan permintaan pembacaan dalam transaksi yang sama. Worker memindahkannya secara adil ke antrean aktif ketika kapasitas tersedia. Browser dapat melanjutkan verifikasi dokumen lain. Worker membaca halaman secara bertahap dari manifest lokal, melakukan preprocessing, RapidOCR lalu inferensi Gemma dari teks OCR, dan menerapkan hasil dalam transaksi pendek dengan pemeriksaan versi/fingerprint. Nomor berkas dan pengiriman Google Form tidak berubah karena enqueue maupun penyelesaian pekerjaan AI. [Perubahan skema 4 dan batas pengukuran](RELIABILITY_2026.md).
 
 ## Kapasitas dan batas awal
 

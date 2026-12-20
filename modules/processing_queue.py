@@ -26,6 +26,10 @@ def record_fingerprint(record: dict) -> str:
             'tingkat_perkembangan', 'google_form_status', 'verification_status',
             'verified_by', 'verified_at', 'updated_at')
     payload = {key: record.get(key) for key in keys}
+    # A newly migrated row starts at zero: retain the pre-upgrade queue hash.
+    # Every subsequent mutation increments the version, including same-second edits.
+    if record.get('row_version'):
+        payload = {**payload, 'row_version': record['row_version']}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -114,6 +118,10 @@ class ProcessingQueue:
             owner = cur.fetchone()
             if not owner or (owner['assigned_user_id'] != user_id and user['role'] != 'admin'):
                 raise QueueError('Draft ini ditugaskan kepada petugas lain.')
+            cur.execute("SELECT record_id,status FROM processing_requests WHERE record_id=%s AND status='WAITING'", (record_id,))
+            deferred = cur.fetchone()
+            if deferred:
+                return {'id': f'request:{record_id}', 'record_id': record_id, 'status': 'DEFERRED'}
             cur.execute('SELECT id,record_id,user_id,status,mode,preprocessing,attempts,queued_at,started_at,finished_at,failure_reason,duration_seconds, '
                         'TIMESTAMPDIFF(SECOND,queued_at,NOW()) AS waiting_seconds '
                         'FROM processing_jobs WHERE record_id=%s ORDER BY id DESC LIMIT 1', (record_id,))
@@ -124,6 +132,66 @@ class ProcessingQueue:
                 cur.execute('SELECT COUNT(*) AS live FROM processing_workers WHERE last_seen>=DATE_SUB(NOW(),INTERVAL 60 SECOND)')
                 job = {**job, 'worker_online': bool(cur.fetchone()['live'])}
             return job
+
+    def request(self, record_id: int, user_id: int) -> dict:
+        """Persist an idempotent automatic read intent even when the queue is full."""
+        from modules.processing_requests import persist_request
+        with self.service._transaction() as cur:
+            self._scheduler(cur)
+            _, session, row = self.service._locked_record(cur, record_id, user_id)
+            self.service._active(session)
+            self.service._editable(row)
+            persist_request(cur, row, user_id)
+            self._promote_requests(cur)
+        return {'record_id': record_id, 'status': 'DEFERRED'}
+
+    def _promote_requests(self, cur) -> int:
+        """Move bounded waiting intents fairly, under the existing scheduler lock."""
+        cur.execute("SELECT COUNT(*) AS n FROM processing_jobs WHERE status IN ('QUEUED','RUNNING')")
+        space = min(32, max(0, self.max_pending - cur.fetchone()['n']))
+        if not space:
+            return 0
+        # Read candidates without holding request-row locks before parent-session locks.
+        cur.execute("SELECT r.*,ROW_NUMBER() OVER (PARTITION BY r.user_id ORDER BY r.requested_at,r.record_id) AS user_position "
+                    "FROM processing_requests r JOIN users u ON u.id=r.user_id "
+                    "JOIN arsip_siup a ON a.id=r.record_id JOIN archive_sessions s ON s.id=a.archive_session_id "
+                    "LEFT JOIN processing_users f ON f.user_id=r.user_id "
+                    "WHERE r.status='WAITING' AND s.status='ACTIVE' AND s.restore_review_required=0 "
+                    "ORDER BY user_position,COALESCE(f.last_claimed,0),r.requested_at,r.record_id LIMIT 128")
+        candidates = list(cur.fetchall())
+        moved = 0
+        for request in candidates:
+            if moved >= space:
+                break
+            record_id, user_id = request['record_id'], request['user_id']
+            try:
+                _, session, row = self.service._locked_record(cur, record_id, user_id)
+                self.service._active(session)
+                self.service._editable(row)
+                if record_fingerprint(row) != request['source_fingerprint']:
+                    raise QueueError('Koreksi manusia dipertahankan.')
+            except WorkflowError:
+                cur.execute("UPDATE processing_requests SET status='CANCELLED',failure_reason='Data atau penugasan berubah' "
+                            'WHERE record_id=%s', (record_id,))
+                continue
+            cur.execute("SELECT id FROM processing_jobs WHERE record_id=%s AND status IN ('QUEUED','RUNNING')", (record_id,))
+            existing = cur.fetchone()
+            if existing:
+                job_id = existing['id']
+            else:
+                cur.execute("SELECT COUNT(*) AS n FROM processing_jobs WHERE user_id=%s AND status IN ('QUEUED','RUNNING')", (user_id,))
+                if cur.fetchone()['n'] >= self.max_per_user:
+                    continue
+                cur.execute('INSERT IGNORE INTO processing_users(user_id) VALUES(%s)', (user_id,))
+                cur.execute('INSERT INTO processing_jobs(record_id,user_id,mode,preprocessing,options_json,source_fingerprint,queued_at) '
+                            "VALUES(%s,%s,'ocr',%s,%s,%s,%s)",
+                            (record_id, user_id, request['preprocessing'], request['options_json'],
+                             request['source_fingerprint'], request['requested_at']))
+                job_id = cur.lastrowid
+                moved += 1
+            cur.execute("UPDATE processing_requests SET status='ENQUEUED',scheduled_at=NOW(6),job_id=%s WHERE record_id=%s",
+                        (job_id, record_id))
+        return moved
 
     def worker_ping(self, worker_id: str) -> None:
         with self.service._transaction() as cur:
@@ -153,6 +221,7 @@ class ProcessingQueue:
             cur.execute("UPDATE processing_jobs SET status=IF(attempts<max_attempts,'QUEUED','FAILED'),"
                         "failure_reason='Worker terputus; lease kedaluwarsa',worker_id=NULL,lease_token=NULL,lease_expires_at=NULL "
                         "WHERE status='RUNNING' AND lease_expires_at<NOW()")
+            self._promote_requests(cur)
             cur.execute("UPDATE processing_jobs j JOIN arsip_siup a ON a.id=j.record_id JOIN archive_sessions s ON s.id=a.archive_session_id "
                         "JOIN users u ON u.id=j.user_id SET j.status='STALE',j.finished_at=NOW(6),j.failure_reason='Dokumen atau penugasan berubah' "
                         "WHERE j.status='QUEUED' AND (s.assigned_user_id<>j.user_id OR s.status='COMPLETED' OR u.is_active=0 OR u.must_change_password=1 "
@@ -212,13 +281,15 @@ class ProcessingQueue:
                 address = fields.get('alamat') or ''
                 if not isinstance(company, str) or not isinstance(address, str):
                     raise QueueError('Hasil pembacaan tidak sesuai format.')
+                quality = ('COMPLETE' if company and address else 'PARTIAL' if company or address else 'EMPTY')
+                metadata = {**metadata, 'extraction_quality': metadata.get('extraction_quality', quality)}
                 self.service._update(cur, record['id'], {
                     'uraian_informasi': company[:10000], 'alamat': address[:10000],
                     'extraction_method': str(metadata.get('method', 'manual'))[:32],
                     'original_ai_output': json.dumps(metadata.get('original_ai_output', fields), ensure_ascii=False),
                     'extraction_metadata': json.dumps(metadata, ensure_ascii=False),
                     'inference_duration': float(metadata.get('duration_seconds', 0)), 'ocr_text': str(ocr_text),
-                    'verification_status': 'PERLU_DIPERIKSA', 'google_form_status': 'EXTRACTED',
+                    'verification_status': 'PERLU_DIPERIKSA' if company or address else 'PERLU_INPUT_MANUAL', 'google_form_status': 'EXTRACTED',
                     'verified_by': None, 'verified_at': None})
                 self.service._audit(cur, user, 'QUEUED_EXTRACTION_SAVED', str(record['id']))
             cur.execute('UPDATE processing_jobs SET status=%s,finished_at=NOW(6),lease_token=NULL,lease_expires_at=NULL,'
