@@ -25,6 +25,7 @@ htmlcov/
 *.sqlite3
 storage_arsip/
 arsip-untuk-training-AI/
+contoh dokumen/
 *.xlsx
 *.csv
 *.log
