@@ -1,4 +1,5 @@
 """The homepage must guide real work without changing archive state."""
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -94,3 +95,12 @@ def test_existing_per_record_session_keeps_confirmed_progress_instead_of_batch_v
     progress = app.get('progress')[0].proto
     assert progress.value == 50 and 'terkonfirmasi' in progress.text
     assert not any('seluruh boks difinalisasi' in caption.value for caption in app.caption)
+
+
+def test_stylesheet_keeps_lightweight_motion_and_reduced_motion_guard():
+    css = (Path(__file__).resolve().parents[1] / 'assets/styles.css').read_text(encoding='utf-8')
+    assert '@keyframes av-fade-up' in css
+    assert '@keyframes av-pulse-dot' in css
+    assert '@media (prefers-reduced-motion: reduce)' in css
+    assert 'animation: none !important; transition: none !important;' in css
+    assert css.rindex('@media (prefers-reduced-motion: reduce)') > css.rindex('@keyframes')
